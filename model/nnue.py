@@ -79,6 +79,14 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
         (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
     )
+    if loss_params.edge_miss_weight != 0.0 or loss_params.edge_alarm_weight != 0.0:
+        t_in = (pf - 0.5).abs() < loss_params.edge_band
+        q_in = (qf.detach() - 0.5).abs() < loss_params.edge_band
+        weights = weights * (
+            1.0
+            + loss_params.edge_miss_weight * (~t_in & q_in)
+            + loss_params.edge_alarm_weight * (t_in & ~q_in)
+        )
     loss = (loss * weights).sum() / weights.sum()
 
     return loss

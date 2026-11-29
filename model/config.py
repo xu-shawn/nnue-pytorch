@@ -108,6 +108,12 @@ class LossParams:
     """exponent of the power law used for the mean error (default=2.5)"""
     qp_asymmetry: float = 0.0
     """Adjust loss if q (prediction) > p (reference) (default=0.0)"""
+    edge_miss_weight: float = 0.0
+    """extra loss weight when the score target is at least `edge_band` from 0.5 and the prediction is not (default=0.0)"""
+    edge_alarm_weight: float = 0.0
+    """extra loss weight when the prediction is at least `edge_band` from 0.5 and the score target is not (default=0.0)"""
+    edge_band: float = 0.1
+    """half-width of the balanced band in expected-score units (default=0.1)"""
     w1: float = 0.0
     """weight boost parameter 1 (default=0.0)"""
     w2: float = 0.5
