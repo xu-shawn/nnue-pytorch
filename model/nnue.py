@@ -1,3 +1,8 @@
+import hashlib
+import os
+import shutil
+import urllib.request
+
 import torch
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
@@ -47,7 +52,80 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
-def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
+NET_URL = "https://tests.stockfishchess.org/api/nn/"
+_TEACHERS: dict = {}
+
+
+def net_path(name: str) -> str:
+    """A local net file, or a net fetched by name from the fishtest server into ./distill_nets."""
+    if os.path.exists(name):
+        return name
+    name = os.path.basename(name)
+    path = os.path.join("distill_nets", name)
+    if not os.path.exists(path):
+        os.makedirs("distill_nets", exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        request = urllib.request.Request(
+            NET_URL + name, headers={"User-Agent": "nnue-pytorch"}
+        )
+        with urllib.request.urlopen(request) as response, open(tmp, "wb") as f:
+            shutil.copyfileobj(response, f)
+        with open(tmp, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if name != f"nn-{digest[:12]}.nnue":
+            os.remove(tmp)
+            raise RuntimeError(f"{name}: checksum mismatch")
+        os.replace(tmp, path)
+    return path
+
+
+def teacher_expected_score(config: NNUEConfig, batch):
+    """Average expected score of the frozen nets in `distill_nets` for a batch."""
+    from .utils import NNUEReader
+
+    us, them, white_indices, black_indices, _outcome, _score, layer_stack_indices = (
+        batch
+    )
+    loss_params = config.loss_params
+    key = (loss_params.distill_nets, str(us.device))
+    if key not in _TEACHERS:
+        nets = []
+        for name in loss_params.distill_nets.split(","):
+            with open(net_path(name.strip()), "rb") as f:
+                reader = NNUEReader(f, config.features, config=config.model_config)
+            if reader.config.ls_remap_table != config.model_config.ls_remap_table:
+                raise RuntimeError(
+                    f"{name}: layer-stack table differs from the model's"
+                )
+            reader.model.eval()
+            reader.model.requires_grad_(False)
+            nets.append(reader.model.to(us.device))
+        _TEACHERS[key] = nets
+    total = None
+    with torch.no_grad():
+        for net in _TEACHERS[key]:
+            e = (
+                net(
+                    us,
+                    them,
+                    white_indices,
+                    black_indices,
+                    layer_stack_indices,
+                    True,
+                    True,
+                )
+                * net.quantization.nnue2score
+            )
+            q = (e - loss_params.in_offset) / loss_params.in_scaling
+            qm = (-e - loss_params.in_offset) / loss_params.in_scaling
+            qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
+            total = qf if total is None else total + qf
+    return total / len(_TEACHERS[key])
+
+
+def calculate_sf_loss(
+    scorenet, score, outcome, loss_params, actual_lambda, teacher_q=None
+):
     score = remap_tablebase_score(
         score,
         base=loss_params.tb_remap_base,
@@ -64,6 +142,11 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     s = (score - loss_params.out_offset) / loss_params.out_scaling
     sm = (-score - loss_params.out_offset) / loss_params.out_scaling
     pf = 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
+    if teacher_q is not None:
+        pf = (
+            pf * (1.0 - loss_params.distill_weight)
+            + teacher_q * loss_params.distill_weight
+        )
 
     # blend that eval based score with the actual game outcome
     # (search-tree samples, outcome > 1, have none and use the score alone)
@@ -420,10 +503,22 @@ class NNUE(nn.Module):
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
+        return self.compute_loss_with_scorenet(
+            scorenet, batch, current_step, self.teacher_target(batch)
+        )
+
+    def teacher_target(self, batch: tuple[Tensor, ...]):
+        loss_params = self.config.loss_params
+        if loss_params.distill_weight != 0.0 and loss_params.distill_nets:
+            return teacher_expected_score(self.config, batch)
+        return None
 
     def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+        self,
+        scorenet: Tensor,
+        batch: tuple[Tensor, ...],
+        current_step: int,
+        teacher_q: Tensor | None = None,
     ):
         (
             _us,
@@ -456,7 +551,12 @@ class NNUE(nn.Module):
         self.current_lambda = actual_lambda.detach()
 
         sf_loss = self._sf_loss_fn(
-            scorenet, score, outcome, self.config.loss_params, actual_lambda
+            scorenet,
+            score,
+            outcome,
+            self.config.loss_params,
+            actual_lambda,
+            teacher_q,
         )
 
         return sf_loss

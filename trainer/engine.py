@@ -218,7 +218,10 @@ class SimpleTrainer:
                 self.model.config.use_fake_weight_quantization and quantize,
             )
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
-                scorenet, batch, self.global_step
+                scorenet,
+                batch,
+                self.global_step,
+                _unwrap_module(self.model).teacher_target(batch),
             )
             _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
                 loss.detach()
