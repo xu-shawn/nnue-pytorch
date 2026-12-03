@@ -7,6 +7,10 @@
 #include <random>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <sstream>
 
 #include "lib/rng.h"
 
@@ -1025,12 +1029,61 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         }
     }
 
+    // --- Optional joint target over (piece count, |score| band) ---
+    // NNUE_CURVE_FILE names a text table: the first line holds the ascending |score| band edges (B - 1 numbers),
+    // then 33 lines (piece count 0..32) of B non-negative weights. When set, it replaces the piece-count spline
+    // target: accepted positions follow the table's joint distribution as far as the source allows, with the same
+    // adaptive scheme (the most over-represented cell is kept at 1 - max skip rate).
+    struct JointCurve {
+        std::vector<int>    edges;
+        std::vector<double> target;
+        double              total    = 0.0;
+        int                 bands    = 0;
+        double              max_skip = 0.975;
+    };
+    std::shared_ptr<const JointCurve> joint_curve;
+    if (const char* cf = std::getenv("NNUE_CURVE_FILE"); cf && *cf)
+    {
+        auto          jc = std::make_shared<JointCurve>();
+        std::ifstream in(cf);
+        std::string   line;
+        if (!in || !std::getline(in, line))
+            throw std::runtime_error(std::string("cannot read NNUE_CURVE_FILE ") + cf);
+        {
+            std::istringstream ls(line);
+            int                v;
+            while (ls >> v)
+                jc->edges.push_back(v);
+        }
+        jc->bands = static_cast<int>(jc->edges.size()) + 1;
+        jc->target.assign(33 * jc->bands, 0.0);
+        for (int pc = 0; pc < 33; ++pc)
+        {
+            if (!std::getline(in, line))
+                throw std::runtime_error("NNUE_CURVE_FILE: expected 33 rows");
+            std::istringstream ls(line);
+            for (int b = 0; b < jc->bands; ++b)
+            {
+                double w = 0.0;
+                if (!(ls >> w) || w < 0.0)
+                    throw std::runtime_error("NNUE_CURVE_FILE: bad row");
+                jc->target[pc * jc->bands + b] = w;
+                jc->total += w;
+            }
+        }
+        if (jc->total <= 0.0)
+            throw std::runtime_error("NNUE_CURVE_FILE: empty table");
+        if (const char* ms = std::getenv("NNUE_CURVE_MAX_SKIP"); ms && *ms)
+            jc->max_skip = std::clamp(std::atof(ms), 0.0, 0.9999);
+        joint_curve = jc;
+    }
+
     const uint64_t tree_sample_skip_threshold = static_cast<uint64_t>(
       (1.0 - std::clamp(config.tree_sample_accept, 0.0, 1.0)) * static_cast<double>(~0ULL));
     const uint64_t decided_skip_threshold = static_cast<uint64_t>(
       (1.0 - std::clamp(config.decided_accept, 0.0, 1.0)) * static_cast<double>(~0ULL));
 
-    return [config, random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
+    return [config, joint_curve, random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
             target_pc_weights_lut, target_pc_weights_total,
             early_ply_accept_prob = std::move(early_ply_accept_prob)](const TrainingDataEntry& e) {
         static constexpr int    VALUE_NONE = 32002;
@@ -1098,6 +1151,58 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             {
                 return true;
             }
+        }
+
+        // Joint (piece count, |score| band) filter; replaces the piece-count filter when a table is given
+        if (joint_curve)
+        {
+            const int pcj = e.pos.piecesBB().count();
+            if (pcj < 0 || pcj > 32)
+                return true;
+            const int B    = joint_curve->bands;
+            const int mag  = std::abs(static_cast<int>(e.score));
+            int       band = 0;
+            while (band < B - 1 && mag >= joint_curve->edges[band])
+                ++band;
+            const int cell = pcj * B + band;
+
+            static thread_local double              alpha_j    = 1.0;
+            static thread_local std::vector<double> hist;
+            static thread_local double              hist_total = 0.0;
+            static thread_local uint64_t            steps_j    = 0;
+            if (hist.empty())
+                hist.assign(33 * B, 0.0);
+
+            hist[cell] += 1.0;
+            hist_total += 1.0;
+            steps_j++;
+
+            const bool update = (steps_j == 1000 || steps_j == 5000 || steps_j == 20000
+                                 || (steps_j > 20000 && steps_j % 20000 == 0));
+            if (update)
+            {
+                // only cells with enough observations set the scale (rare cells are too noisy)
+                double min_ratio = std::numeric_limits<double>::infinity();
+                for (int c = 0; c < 33 * B; ++c)
+                    if (joint_curve->target[c] > 0.0 && hist[c] >= 30.0)
+                        min_ratio = std::min(min_ratio, (hist_total * joint_curve->target[c])
+                                                          / (joint_curve->total * hist[c]));
+                if (std::isfinite(min_ratio) && min_ratio > 0.0)
+                    alpha_j = (1.0 - joint_curve->max_skip) / min_ratio;
+                if (steps_j >= 200000 && steps_j % 100000 == 0)
+                {
+                    for (auto& h : hist)
+                        h *= 0.5;
+                    hist_total *= 0.5;
+                }
+            }
+
+            double accept = 0.0;
+            if (joint_curve->target[cell] > 0.0)
+                accept = alpha_j * (hist_total * joint_curve->target[cell])
+                       / (joint_curve->total * hist[cell]);
+            accept = std::clamp(accept, 0.0, 1.0);
+            return prng() < static_cast<uint64_t>((1.0 - accept) * static_cast<double>(~0ULL));
         }
 
         // Dynamic Piece Count Filter
