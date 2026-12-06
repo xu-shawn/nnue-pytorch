@@ -6,7 +6,20 @@ from torch import nn
 from ..quantize import QuantizationManager
 from .config import LayerStacksConfig
 from .stack_table import table_from_str
-from .stacked_linear import FactorizedStackedLinear, StackedLinear
+from .stacked_linear import FactorizedStackedLinear, StackedLinear, grouped_l1_preferred
+
+try:
+    from .grouped_linear_cuda import (
+        build_bucket_plan,
+        cuda_tf32_applicable,
+        grouped_linear_planned_fwd,
+        scatter_1d_by_perm,
+    )
+except (ImportError, OSError, RuntimeError):
+    build_bucket_plan = None
+    cuda_tf32_applicable = None
+    grouped_linear_planned_fwd = None
+    scatter_1d_by_perm = None
 
 # Number of states of each layer-stack key (see LayerStacksConfig.ls_keys)
 STACK_KEY_STATES = {"piececount": 8, "queen": 4, "pawnhalf": 3, "manyoffi": 2}
@@ -83,6 +96,30 @@ class LayerStacks(nn.Module):
         self.register_buffer("stack_remap", stored[remap], persistent=False)
         self.register_buffer("stack_fallback", remap.clone())
 
+    def _use_planned_cuda(
+        self,
+        x: torch.Tensor,
+        fake_quantize_acts: bool,
+        fake_quantize_weights: bool,
+    ) -> bool:
+        if (
+            not (fake_quantize_acts and fake_quantize_weights)
+            or build_bucket_plan is None
+            or cuda_tf32_applicable is None
+            or not grouped_l1_preferred(self.count)
+        ):
+            return False
+        if not cuda_tf32_applicable(
+            x, self.l1.linear.weight, self.l1.linear.bias, self.count
+        ):
+            return False
+        for layer in (self.l2, self.output):
+            k = layer.in_features
+            n = layer.out_features
+            if not (64 <= k <= 4096 and k % 64 == 0 and 1 <= n <= 128):
+                return False
+        return True
+
     def forward(
         self,
         x: torch.Tensor,
@@ -90,7 +127,14 @@ class LayerStacks(nn.Module):
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
     ):
-        l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
+        planned = self._use_planned_cuda(x, fake_quantize_acts, fake_quantize_weights)
+        if planned:
+            plan = build_bucket_plan(ls_indices, self.count)
+            w1, b1 = self.l1.effective_weight_and_bias(fake_quantize_weights)
+            l1c_ = grouped_linear_planned_fwd(x, w1, b1, *plan, self.count, True, False)
+        else:
+            plan = None
+            l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
 
         # Extract the short-path skip connection before fake quantization
         l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
@@ -108,7 +152,13 @@ class LayerStacks(nn.Module):
         l1x_ = torch.cat([l1_sqr, l1x_], dim=1)
         l1x_ = self.quantization.clip_ls_act(l1x_)
 
-        l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
+        if planned:
+            w2, b2 = self.l2.effective_weight_and_bias(fake_quantize_weights)
+            l2c_ = grouped_linear_planned_fwd(
+                l1x_, w2, b2, *plan, self.count, False, False
+            )
+        else:
+            l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
         l2x_ = l2c_
 
         l2_sqr = torch.pow(l2x_, 2.0)
@@ -125,7 +175,13 @@ class LayerStacks(nn.Module):
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 
-        l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights)
+        if planned:
+            w3, b3 = self.output.effective_weight_and_bias(fake_quantize_weights)
+            l3c_ = grouped_linear_planned_fwd(
+                l3_input, w3, b3, *plan, self.count, False, False
+            )
+        else:
+            l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights)
 
         if fake_quantize_acts:
             l1x_out = self.quantization.fake_quantize_skip_act(l1x_out)
@@ -133,6 +189,9 @@ class LayerStacks(nn.Module):
         l3x_ = l3c_ + l1x_out
         if fake_quantize_acts:
             l3x_ = self.quantization.fake_quantize_output(l3x_)
+
+        if planned:
+            l3x_ = scatter_1d_by_perm(l3x_, plan[0])
 
         assert l3x_.shape[1] == 1, (
             f"Expected output shape (batch_size, 1), got {l3x_.shape}"

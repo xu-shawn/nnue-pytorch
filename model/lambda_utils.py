@@ -70,6 +70,12 @@ class LambdaController(nn.Module):
 
             actual_lambda = actual_lambda + cfg.lambda_cycle_delta * cos_val
 
+        cycle_scale = (
+            cos_val
+            if (cfg.lambda_schedule_steps >= 0 and cfg.lambda_cycle_jitter)
+            else 1.0
+        )
+
         if is_training:
             if cfg.jitter_lambda_batch != 0.0:
                 jitter_lambda_batch = cfg.jitter_lambda_batch * math.sqrt(
@@ -81,27 +87,34 @@ class LambdaController(nn.Module):
                 self.jitter_buffer.mul_(cfg.jitter_decay_lambda_batch).add_(
                     batch_jitter_delta
                 )
-                batch_jitter = self.jitter_buffer.expand_as(scorenet)
-                if cfg.lambda_schedule_steps >= 0 and cfg.lambda_cycle_jitter:
-                    batch_jitter = batch_jitter * cos_val
-                actual_lambda = actual_lambda + batch_jitter
+                if cycle_scale != 0.0:
+                    actual_lambda = actual_lambda + self.jitter_buffer * cycle_scale
 
-            if cfg.jitter_lambda_sample != 0.0:
-                sample_jitter = torch.randn_like(scorenet) * cfg.jitter_lambda_sample
-                if cfg.lambda_schedule_steps >= 0 and cfg.lambda_cycle_jitter:
-                    sample_jitter = sample_jitter * cos_val
-                actual_lambda = actual_lambda + sample_jitter
+            sample_scale = cfg.jitter_lambda_sample * cycle_scale
+            if sample_scale != 0.0:
+                actual_lambda = (
+                    actual_lambda + torch.randn_like(scorenet) * sample_scale
+                )
         else:
-            eval_jitter_lambda = cfg.jitter_lambda_sample + cfg.jitter_lambda_batch
-            if eval_jitter_lambda != 0.0:
-                sample_jitter = torch.randn_like(scorenet) * eval_jitter_lambda
-                if cfg.lambda_schedule_steps >= 0 and cfg.lambda_cycle_jitter:
-                    sample_jitter = sample_jitter * cos_val
-                actual_lambda = actual_lambda + sample_jitter
+            eval_jitter_scale = (
+                cfg.jitter_lambda_sample + cfg.jitter_lambda_batch
+            ) * cycle_scale
+            if eval_jitter_scale != 0.0:
+                actual_lambda = (
+                    actual_lambda + torch.randn_like(scorenet) * eval_jitter_scale
+                )
 
         if torch.is_tensor(actual_lambda):
             return actual_lambda.clamp(0.0, 1.0)
-        return max(0.0, min(1.0, actual_lambda))
+        clamped = max(0.0, min(1.0, actual_lambda))
+        has_jitter = (
+            (cfg.jitter_lambda_batch != 0.0 or cfg.jitter_lambda_sample != 0.0)
+            if is_training
+            else (cfg.jitter_lambda_sample + cfg.jitter_lambda_batch != 0.0)
+        )
+        if has_jitter:
+            return torch.full((), clamped, dtype=scorenet.dtype, device=scorenet.device)
+        return clamped
 
     def on_save_checkpoint(self, checkpoint):
         # Manually save the training-only buffer to the training checkpoint

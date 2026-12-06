@@ -3,9 +3,10 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
-from ...quantize import QuantizationManager
+from ...quantize import FAKE_QUANTIZE_EPS, QuantizationManager
 from ..features.input_feature import InputFeature
 from . import fused_weight_quant as _fwq
+from . import quantized_ft as _qft
 from . import tiled_ft_backward
 from .double_ft_functions import double_feature_transform
 from .tiled_ft_prep import register_prep
@@ -153,6 +154,33 @@ class ComposedFeatureTransformer(nn.Module):
         fake_quantize_weights: bool,
         backend: str = "auto",
     ) -> torch.Tensor:
+        if fake_quantize_weights and backend in ("auto", "fused"):
+            segs = _fwq.segments_of(self.features)
+            scale = self.quantization.weight_scales_dict["ft_weight"]
+            bias_scale = self.quantization.weight_scales_dict["ft_bias"]
+            max_q_float = self.quantization.config.ft_quantized_max
+            if scale == bias_scale and _qft.usable(
+                segs,
+                self.l1_size,
+                self.NUM_INPUTS,
+                scale,
+                max_q_float,
+                us.device,
+            ):
+                return _qft.forward_quantized_ft(
+                    us,
+                    white_indices,
+                    black_indices,
+                    self.bias,
+                    segs,
+                    scale,
+                    int(max_q_float),
+                    fake_quantize_acts,
+                    self.quantization.config.hidden_quantized_one,
+                    FAKE_QUANTIZE_EPS,
+                    self.quantization.l0_correction_factor,
+                )
+
         merged, bias = self.merged_weight_and_bias(fake_quantize_weights)
         ft_max_act = self.quantization.max_ft_activation
 

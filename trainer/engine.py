@@ -156,10 +156,59 @@ class SimpleTrainer:
         # forward pass; the loss is computed outside so callbacks can keep the
         # plain NNUE object as ``self.model``.
         self.model.to(self.device)
+        self._params_list = [p for p in self.model.parameters() if p.requires_grad]
+        self._fused_adamw_runner = None
+        try:
+            from model.optimizers.fused_adamw_cuda import FusedAdamWRunner
+
+            if FusedAdamWRunner.is_supported(self.optimizer, self.device):
+                unwrapped_inner = _unwrap_module(_unwrap_module(self.model).model)
+                ft_mod = getattr(unwrapped_inner, "input", None)
+                self._fused_adamw_runner = FusedAdamWRunner(
+                    self.optimizer, self.device, ft_module=ft_mod
+                )
+        except Exception:  # noqa: BLE001
+            self._fused_adamw_runner = None
         self._ddp_model: nn.Module | None = None
+        self._manual_ddp_ft_params: list[nn.Parameter] = []
         if self.world_size > 1:
             inner_model = _unwrap_module(self.model).model
             inner_model.to(self.device)
+            # On CUDA NCCL, exclude large FT weight parameters from DDP's reducer
+            # buckets so quantized_double_ft_bwd can overlap 3-stage scatter with
+            # zero-copy async NCCL AllReduce directly on grad_weight.
+            if (
+                self.device.type == "cuda"
+                and dist.is_initialized()
+                and dist.get_backend() == "nccl"
+            ):
+                unwrapped_inner = _unwrap_module(inner_model)
+                ft_mod = getattr(unwrapped_inner, "input", None)
+                if ft_mod is not None and hasattr(ft_mod, "features"):
+                    ft_param_ids = {
+                        id(p)
+                        for f in ft_mod.features
+                        for p in f.parameters()
+                        if p.requires_grad
+                    }
+                    ignored_names = [
+                        name
+                        for name, p in inner_model.named_parameters()
+                        if id(p) in ft_param_ids
+                    ]
+                    if ignored_names:
+                        # Set directly on inner_model (top-level module passed to DDP,
+                        # including torch.compile OptimizedModule) so DDP.__init__ sees it.
+                        object.__setattr__(
+                            inner_model,
+                            "_ddp_params_and_buffers_to_ignore",
+                            ignored_names,
+                        )
+                        self._manual_ddp_ft_params = [
+                            p
+                            for _, p in inner_model.named_parameters()
+                            if id(p) in ft_param_ids
+                        ]
             kwargs = {
                 "gradient_as_bucket_view": True,
                 "static_graph": True,
@@ -171,6 +220,20 @@ class SimpleTrainer:
                 kwargs["device_ids"] = [self.local_rank]
                 kwargs["output_device"] = self.local_rank
             self._ddp_model = DDP(inner_model, **kwargs)
+            if self._manual_ddp_ft_params:
+                ignored_set = set(getattr(self._ddp_model, "parameters_to_ignore", ()))
+                from model.modules.feature_transformer import (
+                    quantized_ft as _qft,
+                )
+
+                if ignored_set and all(n in ignored_set for n in ignored_names):
+                    _qft.set_ddp_overlap_enabled(True)
+                    for p in self._manual_ddp_ft_params:
+                        dist.broadcast(p.data, src=0)
+                else:
+                    # Safety fallback: never double-AllReduce if DDP did not ignore them.
+                    self._manual_ddp_ft_params = []
+                    _qft.set_ddp_overlap_enabled(False)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -182,8 +245,14 @@ class SimpleTrainer:
                 method(*args, **kwargs)
 
     def _move_batch_to_device(self, batch):
+        if all(
+            not isinstance(t, torch.Tensor) or t.device == self.device for t in batch
+        ):
+            return batch
         return tuple(
-            t.to(self.device, non_blocking=True) if isinstance(t, torch.Tensor) else t
+            t.to(self.device, non_blocking=True)
+            if isinstance(t, torch.Tensor) and t.device != self.device
+            else t
             for t in batch
         )
 
@@ -221,12 +290,10 @@ class SimpleTrainer:
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
                 scorenet, batch, self.global_step
             )
-            _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
-                loss.detach()
-            )
             outputs = {"loss": loss, "train_loss": loss.detach()}
         else:
-            outputs = self.model.train_step(batch, self.current_epoch, self.global_step)
+            loss = self.model.compute_loss(batch, self.global_step)
+            outputs = {"loss": loss, "train_loss": loss.detach()}
         return outputs
 
     # ------------------------------------------------------------------
@@ -292,6 +359,8 @@ class SimpleTrainer:
             unwrapped.on_load_checkpoint(checkpoint, resuming=True)
 
         self._call_callbacks("on_load_checkpoint", self, checkpoint)
+        if self._fused_adamw_runner is not None:
+            self._fused_adamw_runner.invalidate()
         return checkpoint
 
     # ------------------------------------------------------------------
@@ -305,21 +374,29 @@ class SimpleTrainer:
         self._call_callbacks("on_fit_start", self)
         self._call_callbacks("on_train_start", self)
 
-        for epoch in range(self.current_epoch, self.max_epochs):
-            self.current_epoch = epoch
-            self._train_epoch(train_loader)
+        try:
+            for epoch in range(self.current_epoch, self.max_epochs):
+                self.current_epoch = epoch
+                self._train_epoch(train_loader)
 
-            if (
-                val_loader is not None
-                and (self.current_epoch + 1) % self.check_val_every_n_epoch == 0
-            ):
-                self.validate(val_loader)
+                if (
+                    val_loader is not None
+                    and (self.current_epoch + 1) % self.check_val_every_n_epoch == 0
+                ):
+                    self.validate(val_loader)
 
-            if self.should_stop:
-                break
+                if self.should_stop:
+                    break
 
-        self._call_callbacks("on_train_end", self)
-        self._call_callbacks("on_fit_end", self)
+            self._call_callbacks("on_train_end", self)
+            self._call_callbacks("on_fit_end", self)
+        finally:
+            if self._fused_adamw_runner is not None:
+                self._fused_adamw_runner.close()
+            if self._manual_ddp_ft_params:
+                from model.modules.feature_transformer import quantized_ft as _qft
+
+                _qft.set_ddp_overlap_enabled(False)
 
     def _train_epoch(self, train_loader):
         self.model.train()
@@ -327,6 +404,9 @@ class SimpleTrainer:
         if hasattr(self.model, "on_train_epoch_start"):
             self.model.on_train_epoch_start()
         self._call_callbacks("on_train_epoch_start", self)
+
+        total_train_loss = None
+        num_train_batches = 0
 
         for batch_idx, batch in enumerate(train_loader):
             batch = self._move_batch_to_device(batch)
@@ -337,16 +417,55 @@ class SimpleTrainer:
 
             outputs = self._training_step(batch)
             loss = outputs["loss"]
+            loss_detached = outputs["train_loss"]
+            total_train_loss = (
+                loss_detached
+                if total_train_loss is None
+                else (total_train_loss + loss_detached)
+            )
+            num_train_batches += 1
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
 
-            if self.gradient_clip_val is not None and self.gradient_clip_val > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), self.gradient_clip_val
-                )
+            if self._manual_ddp_ft_params:
+                from model.modules.feature_transformer import quantized_ft as _qft
 
-            self.optimizer.step()
+                if not _qft.consume_ft_allreduced_flag():
+                    # Warmup step (unquantized FT path): AllReduce excluded FT grads directly.
+                    works = [
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, async_op=True)
+                        for p in self._manual_ddp_ft_params
+                        if p.grad is not None
+                    ]
+                    for w in works:
+                        w.wait()
+
+            if self._fused_adamw_runner is not None:
+                grad_scale = None
+                if self.gradient_clip_val is not None and self.gradient_clip_val > 0:
+                    grads = [p.grad for p in self._params_list if p.grad is not None]
+                    if grads:
+                        norms = torch._foreach_norm(grads, 2.0)
+                        total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
+                        grad_scale = (
+                            (total_norm + 1e-6) / self.gradient_clip_val
+                        ).clamp_(min=1.0)
+                cfg = getattr(_unwrap_module(self.model), "config", None)
+                write_ft_i16 = bool(
+                    cfg is not None
+                    and cfg.use_fake_weight_quantization
+                    and (self.global_step + 1) >= cfg.fake_quant_warmup_steps
+                )
+                self._fused_adamw_runner.step(
+                    grad_scale=grad_scale, write_ft_i16=write_ft_i16
+                )
+            else:
+                if self.gradient_clip_val is not None and self.gradient_clip_val > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(), self.gradient_clip_val
+                    )
+                self.optimizer.step()
 
             # Step OneCycleLR-style schedulers every optimizer step.
             for sch in self._schedulers:
@@ -357,7 +476,7 @@ class SimpleTrainer:
 
             # Store the raw loss tensor (GPU).  Only convert to float
             # when logging is due or when a callback needs the scalar.
-            self.callback_metrics["train_loss"] = outputs["train_loss"].detach()
+            self.callback_metrics["train_loss"] = loss_detached
 
             if (batch_idx + 1) % self.log_every_n_steps == 0 or (
                 batch_idx + 1
@@ -385,8 +504,15 @@ class SimpleTrainer:
 
             self._call_callbacks("on_train_batch_end", self, batch, batch_idx, outputs)
 
-        # Compute and log epoch-level training loss before the model resets it.
-        train_loss_epoch = self.model.loss_metrics["train_loss_epoch"].compute().item()
+        # Compute and log epoch-level training loss (synchronized across DDP ranks).
+        if total_train_loss is None or num_train_batches == 0:
+            train_loss_epoch = float("nan")
+        else:
+            mean_tensor = total_train_loss / num_train_batches
+            if self.world_size > 1:
+                dist.all_reduce(mean_tensor, op=dist.ReduceOp.SUM)
+                mean_tensor = mean_tensor / self.world_size
+            train_loss_epoch = mean_tensor.item()
         self.callback_metrics["train_loss_epoch"] = train_loss_epoch
         self._log_metrics(
             {"train_loss_epoch": train_loss_epoch, "epoch": self.current_epoch},

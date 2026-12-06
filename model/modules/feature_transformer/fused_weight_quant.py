@@ -40,6 +40,31 @@ extern "C" __global__ void merge_quant(float4* __restrict__ out, const float4* _
 }
 """
 
+_SRC_I16 = r"""
+static __device__ __forceinline__ short clamp_i16(float x) {
+    int q = (int)rintf(x);
+    if (q < -32767) q = -32767;
+    else if (q > 32767) q = 32767;
+    return (short)q;
+}
+
+// out_i16 = clamp_i16(rint((w + v) * s)), writing short4 (8 B) per float4 (16 B) read.
+// Halves memory write traffic and halves the weight table footprint for FT forward.
+extern "C" __global__ void merge_quant_i16(short4* __restrict__ out, const float4* __restrict__ w,
+                                           const float4* __restrict__ v, int vn4, int nb, float s) {
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < vn4; j += blockDim.x * gridDim.x) {
+        const float4 a = v != nullptr ? v[j] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int b = 0; b < nb; ++b) {
+            const long long i = (long long)b * vn4 + j;
+            float4 x = w[i];
+            if (v != nullptr) { x.x = x.x + a.x; x.y = x.y + a.y; x.z = x.z + a.z; x.w = x.w + a.w; }
+            out[i] = make_short4(clamp_i16(x.x * s), clamp_i16(x.y * s),
+                                 clamp_i16(x.z * s), clamp_i16(x.w * s));
+        }
+    }
+}
+"""
+
 
 # Grid of the kernel's grid-stride loop: enough blocks to occupy the GPU; the loop covers the rest.
 _MAX_BLOCKS = 82 * 16
@@ -154,3 +179,59 @@ def merge_and_fake_quantize(segs, scale):
     layout = tuple((v is not None, nb) for _, v, nb in segs)
     params = [p for w, v, _ in segs for p in ((w, v) if v is not None else (w,))]
     return _MergeFakeQuant.apply(scale, layout, *params)
+
+
+def merge_and_quantize_i16_raw(
+    params: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    layout: tuple[tuple[bool, int], ...],
+    scale: float,
+) -> torch.Tensor:
+    """Merge feature segments and quantize to int16 integers ``round((w + v) * scale)``.
+
+    Non-differentiable raw buffer builder; gradients are routed by the enclosing fused FT op.
+    """
+    s = np.float32(scale)
+    rows = sum(params[i].shape[0] for i, (has_v, _) in _iter_layout(layout))
+    cols = params[0].shape[1]
+    out = torch.empty(rows, cols, device=params[0].device, dtype=torch.int16)
+    r0 = 0
+    with cupy_stream(out.device):
+        kernel = compile_kernel(("merge_quant_i16",), _SRC_I16, "merge_quant_i16")
+        for i, (has_v, nb) in _iter_layout(layout):
+            w = params[i]
+            if w.numel():
+                v = params[i + 1] if has_v else None
+                n4 = (w if v is None else v).numel() // 4
+                kernel(
+                    (min((n4 + 255) // 256, _MAX_BLOCKS),),
+                    (256,),
+                    (
+                        out[r0:].data_ptr(),
+                        w.data_ptr(),
+                        0 if v is None else v.data_ptr(),
+                        np.int32(n4),
+                        np.int32(1 if v is None else nb),
+                        s,
+                    ),
+                )
+            r0 += w.shape[0]
+    return out
+
+
+def split_merged_grad(
+    grad: torch.Tensor,
+    layout: tuple[tuple[bool, int], ...],
+    shapes: list[torch.Size],
+) -> list[torch.Tensor]:
+    """Split merged (total_rows, L1) weight gradient back into per-segment (and virtual) grads."""
+    grad = grad.contiguous()
+    grads: list[torch.Tensor] = [None] * len(shapes)  # type: ignore[list-item]
+    r0 = 0
+    for i, (has_v, nb) in _iter_layout(layout):
+        nr = shapes[i][0]
+        g = grad[r0 : r0 + nr]
+        grads[i] = g
+        if has_v:
+            grads[i + 1] = g.view(nb, *shapes[i + 1]).sum(0)
+        r0 += nr
+    return grads

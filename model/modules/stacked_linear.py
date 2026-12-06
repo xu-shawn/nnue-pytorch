@@ -98,12 +98,9 @@ class StackedLinear(nn.Module):
         self.linear.weight.copy_(init_weight.repeat(self.count, 1))
         self.linear.bias.copy_(init_bias.repeat(self.count))
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        ls_indices: torch.Tensor,
-        fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
+    def effective_weight_and_bias(
+        self, fake_quantize_weights: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         weight = self.linear.weight
         bias = self.linear.bias
         ge = self.group_expansion()
@@ -121,6 +118,15 @@ class StackedLinear(nn.Module):
             bias = self.quantization.fake_quantize_weights(
                 bias, f"{self.layer_key}_bias"
             )
+        return weight, bias
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_weights: bool = False,
+    ) -> torch.Tensor:
+        weight, bias = self.effective_weight_and_bias(fake_quantize_weights)
 
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, weight, bias, self.count
@@ -179,12 +185,9 @@ class FactorizedStackedLinear(StackedLinear):
         self.factorized_linear = nn.Linear(in_features, out_features)
         self.zero_virtual_weights()
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        ls_indices: torch.Tensor,
-        fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
+    def effective_weight_and_bias(
+        self, fake_quantize_weights: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         merged_weight = self.linear.weight + self.factorized_linear.weight.repeat(
             self.count, 1
         )
@@ -205,6 +208,17 @@ class FactorizedStackedLinear(StackedLinear):
             merged_bias = self.quantization.fake_quantize_weights(
                 merged_bias, f"{self.layer_key}_bias"
             )
+        return merged_weight, merged_bias
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_weights: bool = False,
+    ) -> torch.Tensor:
+        merged_weight, merged_bias = self.effective_weight_and_bias(
+            fake_quantize_weights
+        )
 
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, merged_weight, merged_bias, self.count

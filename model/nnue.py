@@ -349,6 +349,9 @@ class NNUE(nn.Module):
             state_dict = {remap.get(k, k): v for k, v in state_dict.items()}
 
         super().load_state_dict(state_dict, *args, **kwargs)
+        from .optimizers.fused_adamw_cuda import invalidate_ft_i16_caches
+
+        invalidate_ft_i16_caches()
 
         if lambda_scheduler_state is not None:
             self.lambda_scheduler.load_state_dict(lambda_scheduler_state)
@@ -380,7 +383,6 @@ class NNUE(nn.Module):
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
         loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["val_loss_epoch"].update(loss)
         return {"val_loss": loss}
 
     def prefetch_hook(self):

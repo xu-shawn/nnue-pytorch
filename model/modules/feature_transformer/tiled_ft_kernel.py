@@ -307,7 +307,12 @@ static __device__ __forceinline__ void flush_row(float* __restrict__ grad_weight
 {
     float* gw = grad_weight + (int64_t)row * L1 + col;
 #pragma unroll
-    for (int c = 0; c < CPL; ++c) { atomicAdd(gw + 32 * c, acc[c]); acc[c] = 0.0f; }
+    for (int c = 0; c < CPL; ++c) {
+        if (acc[c] != 0.0f) {
+            atomicAdd(gw + 32 * c, acc[c]);
+            acc[c] = 0.0f;
+        }
+    }
 }
 
 // Move a lane's walk to the row of its next entry: a new row flushes the one before it.
@@ -437,4 +442,429 @@ def scatter_kernel(l1_size: int):
         src,
         "tiled_scatter",
         dynamic_shared=SCATTER_SHARED_BYTES,
+    )
+
+
+_FORWARD_Q16_SRC = r"""
+typedef signed short int16_t;
+typedef unsigned char uint8_t;
+
+static __device__ __forceinline__ float post_act(float v, float act_s, float act_eps, float act_inv, float act_corr) {
+#if FAKE_QUANT_ACTS
+    float h = __fmul_rn(floorf(__fadd_rn(__fmul_rn(v, act_s), act_eps)), act_inv);
+    return __fmul_rn(h, act_corr);
+#else
+    return __fmul_rn(v, act_corr);
+#endif
+}
+
+// Quantized int16 FT forward, one block per perspective list in tile order (prep.order) for L2
+// cache locality on both perspectives. Accumulates int16 weights in exact int32, clamps to
+// [0, max_q], stores uint8 clamped values (4x smaller than fp32), and fuses activation fake
+// quantization into the l0_out write.
+extern "C" __global__ void __launch_bounds__(NTHREADS) forward_q16_ordered(
+    const float* __restrict__ us,
+    const int32_t* __restrict__ white_indices,
+    const int32_t* __restrict__ black_indices,
+    const int32_t* __restrict__ order,
+    const int16_t* __restrict__ weight_i16,
+    const int32_t* __restrict__ bias_i32,
+    float* __restrict__ l0_out,
+    uint8_t* __restrict__ clamped_u8,
+    const int32_t batch_size,
+    const int32_t max_q,
+    const float inv_s2,
+    const float act_s,
+    const float act_eps,
+    const float act_inv,
+    const float act_corr
+) {
+    __shared__ int32_t s_idx[MAXA];
+    __shared__ int32_t s_n_active;
+    const int tid = threadIdx.x;
+    const int32_t li = order != nullptr ? __ldg(&order[blockIdx.x]) : (int32_t)blockIdx.x;
+    const int32_t is_black = li >= batch_size ? 1 : 0;
+    const int32_t pos = is_black ? (li - batch_size) : li;
+    const int32_t* idx_row = is_black ? (black_indices + (int64_t)pos * MAXA)
+                                      : (white_indices + (int64_t)pos * MAXA);
+
+    if (tid == 0) s_n_active = MAXA;
+    __syncthreads();
+
+    int32_t first_neg = MAXA;
+    for (int k = tid; k < MAXA; k += NTHREADS) {
+        int32_t r = __ldg(&idx_row[k]);
+        s_idx[k] = r;
+        if (r < 0 && k < first_neg) first_neg = k;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        int32_t other = __shfl_xor_sync(0xFFFFFFFFu, first_neg, o);
+        if (other < first_neg) first_neg = other;
+    }
+    if ((tid & 31) == 0 && first_neg < MAXA) atomicMin(&s_n_active, first_neg);
+    __syncthreads();
+
+    const int col = tid * 4;
+    if (col >= HALF) return;
+
+    const int32_t n_active = s_n_active;
+    const int4 b0 = __ldg((const int4*)(bias_i32 + col));
+    const int4 b1 = __ldg((const int4*)(bias_i32 + HALF + col));
+    int32_t a0_0 = b0.x, a0_1 = b0.y, a0_2 = b0.z, a0_3 = b0.w;
+    int32_t a1_0 = b1.x, a1_1 = b1.y, a1_2 = b1.z, a1_3 = b1.w;
+
+    int k = 0;
+    for (; k + 4 <= n_active; k += 4) {
+        const int32_t r0 = s_idx[k + 0];
+        const int32_t r1 = s_idx[k + 1];
+        const int32_t r2 = s_idx[k + 2];
+        const int32_t r3 = s_idx[k + 3];
+        const short4 w0_0 = __ldg((const short4*)(weight_i16 + (int64_t)r0 * L1 + col));
+        const short4 w1_0 = __ldg((const short4*)(weight_i16 + (int64_t)r0 * L1 + HALF + col));
+        const short4 w0_1 = __ldg((const short4*)(weight_i16 + (int64_t)r1 * L1 + col));
+        const short4 w1_1 = __ldg((const short4*)(weight_i16 + (int64_t)r1 * L1 + HALF + col));
+        const short4 w0_2 = __ldg((const short4*)(weight_i16 + (int64_t)r2 * L1 + col));
+        const short4 w1_2 = __ldg((const short4*)(weight_i16 + (int64_t)r2 * L1 + HALF + col));
+        const short4 w0_3 = __ldg((const short4*)(weight_i16 + (int64_t)r3 * L1 + col));
+        const short4 w1_3 = __ldg((const short4*)(weight_i16 + (int64_t)r3 * L1 + HALF + col));
+        a0_0 += (int32_t)w0_0.x + (int32_t)w0_1.x + (int32_t)w0_2.x + (int32_t)w0_3.x;
+        a0_1 += (int32_t)w0_0.y + (int32_t)w0_1.y + (int32_t)w0_2.y + (int32_t)w0_3.y;
+        a0_2 += (int32_t)w0_0.z + (int32_t)w0_1.z + (int32_t)w0_2.z + (int32_t)w0_3.z;
+        a0_3 += (int32_t)w0_0.w + (int32_t)w0_1.w + (int32_t)w0_2.w + (int32_t)w0_3.w;
+        a1_0 += (int32_t)w1_0.x + (int32_t)w1_1.x + (int32_t)w1_2.x + (int32_t)w1_3.x;
+        a1_1 += (int32_t)w1_0.y + (int32_t)w1_1.y + (int32_t)w1_2.y + (int32_t)w1_3.y;
+        a1_2 += (int32_t)w1_0.z + (int32_t)w1_1.z + (int32_t)w1_2.z + (int32_t)w1_3.z;
+        a1_3 += (int32_t)w1_0.w + (int32_t)w1_1.w + (int32_t)w1_2.w + (int32_t)w1_3.w;
+    }
+    for (; k < n_active; ++k) {
+        const int32_t r = s_idx[k];
+        const short4 w0 = __ldg((const short4*)(weight_i16 + (int64_t)r * L1 + col));
+        const short4 w1 = __ldg((const short4*)(weight_i16 + (int64_t)r * L1 + HALF + col));
+        a0_0 += w0.x; a0_1 += w0.y; a0_2 += w0.z; a0_3 += w0.w;
+        a1_0 += w1.x; a1_1 += w1.y; a1_2 += w1.z; a1_3 += w1.w;
+    }
+
+    const int32_t c0_0 = min(max(a0_0, 0), max_q);
+    const int32_t c0_1 = min(max(a0_1, 0), max_q);
+    const int32_t c0_2 = min(max(a0_2, 0), max_q);
+    const int32_t c0_3 = min(max(a0_3, 0), max_q);
+    const int32_t c1_0 = min(max(a1_0, 0), max_q);
+    const int32_t c1_1 = min(max(a1_1, 0), max_q);
+    const int32_t c1_2 = min(max(a1_2, 0), max_q);
+    const int32_t c1_3 = min(max(a1_3, 0), max_q);
+
+    if (clamped_u8 != nullptr) {
+        // Store in block/tile order p = blockIdx.x for sequential coalesced writes & backward reads.
+        *(uchar4*)(clamped_u8 + (int64_t)blockIdx.x * L1 + col) =
+            make_uchar4((uint8_t)c0_0, (uint8_t)c0_1, (uint8_t)c0_2, (uint8_t)c0_3);
+        *(uchar4*)(clamped_u8 + (int64_t)blockIdx.x * L1 + HALF + col) =
+            make_uchar4((uint8_t)c1_0, (uint8_t)c1_1, (uint8_t)c1_2, (uint8_t)c1_3);
+    }
+
+    const int32_t white_to_move = __ldg(&us[pos]) > 0.5f ? 1 : 0;
+    const int32_t out_offset = (is_black ^ (1 - white_to_move)) ? HALF : 0;
+
+    float4 out4;
+    out4.x = post_act((float)(c0_0 * c1_0) * inv_s2, act_s, act_eps, act_inv, act_corr);
+    out4.y = post_act((float)(c0_1 * c1_1) * inv_s2, act_s, act_eps, act_inv, act_corr);
+    out4.z = post_act((float)(c0_2 * c1_2) * inv_s2, act_s, act_eps, act_inv, act_corr);
+    out4.w = post_act((float)(c0_3 * c1_3) * inv_s2, act_s, act_eps, act_inv, act_corr);
+    *(float4*)(l0_out + (int64_t)pos * L1 + out_offset + col) = out4;
+}
+"""
+
+
+def forward_q16_ordered_threads(l1_size: int) -> int:
+    half_q = (l1_size // 2) // 4
+    return ((half_q + 31) // 32) * 32
+
+
+def forward_q16_ordered_kernel(max_active: int, l1_size: int, fake_quant_acts: bool):
+    nthreads = forward_q16_ordered_threads(l1_size)
+    src = (
+        _TYPES
+        + _defines(
+            MAXA=max_active,
+            L1=l1_size,
+            HALF=l1_size // 2,
+            NTHREADS=nthreads,
+            FAKE_QUANT_ACTS=1 if fake_quant_acts else 0,
+        )
+        + _FORWARD_Q16_SRC
+    )
+    return compile_kernel(
+        ("tiled_fwd_q16", max_active, l1_size, bool(fake_quant_acts)),
+        src,
+        "forward_q16_ordered",
+    )
+
+
+_PROLOGUE_U8_ORDERED_SRC = r"""
+typedef unsigned char uint8_t;
+
+// Vectorized prologue reading uint8 clamped activations (4x smaller than fp32) and grad_l0 once
+// per perspective, writing grad_ordered directly in tile order p so tiled_scatter_ordered loads
+// contiguous sequential rows with zero indirection.
+extern "C" __global__ void __launch_bounds__(NTHREADS) prologue_u8_ordered(
+    const float* __restrict__ us,
+    const float* __restrict__ grad_l0,
+    const uint8_t* __restrict__ clamped_u8,
+    const int32_t* __restrict__ order,
+    float* __restrict__ grad_ordered,
+    const int32_t batch_size,
+    const int32_t max_q,
+    const float inv_scale,
+    const int32_t clamped_is_ordered
+) {
+    const int col = threadIdx.x * 4;
+    if (col >= HALF) return;
+    const int32_t p = blockIdx.x;
+    const int32_t li = __ldg(&order[p]);
+    const int32_t is_black = li >= batch_size ? 1 : 0;
+    const int32_t pos = is_black ? (li - batch_size) : li;
+    const int32_t white_to_move = __ldg(&us[pos]) > 0.5f ? 1 : 0;
+    const int32_t slot = (is_black ^ (1 - white_to_move)) ? HALF : 0;
+    const int32_t c_row = clamped_is_ordered ? p : li;
+
+    const uchar4 c0 = __ldg((const uchar4*)(clamped_u8 + (int64_t)c_row * L1 + col));
+    const uchar4 c1 = __ldg((const uchar4*)(clamped_u8 + (int64_t)c_row * L1 + HALF + col));
+    const float4 g = __ldg((const float4*)(grad_l0 + (int64_t)pos * L1 + slot + col));
+
+    const uint8_t mq = (uint8_t)max_q;
+    float4 d0, d1;
+    d0.x = (c0.x == 0 || c0.x == mq) ? 0.0f : g.x * ((float)c1.x * inv_scale);
+    d0.y = (c0.y == 0 || c0.y == mq) ? 0.0f : g.y * ((float)c1.y * inv_scale);
+    d0.z = (c0.z == 0 || c0.z == mq) ? 0.0f : g.z * ((float)c1.z * inv_scale);
+    d0.w = (c0.w == 0 || c0.w == mq) ? 0.0f : g.w * ((float)c1.w * inv_scale);
+
+    d1.x = (c1.x == 0 || c1.x == mq) ? 0.0f : g.x * ((float)c0.x * inv_scale);
+    d1.y = (c1.y == 0 || c1.y == mq) ? 0.0f : g.y * ((float)c0.y * inv_scale);
+    d1.z = (c1.z == 0 || c1.z == mq) ? 0.0f : g.z * ((float)c0.z * inv_scale);
+    d1.w = (c1.w == 0 || c1.w == mq) ? 0.0f : g.w * ((float)c0.w * inv_scale);
+
+    *(float4*)(grad_ordered + (int64_t)p * L1 + col) = d0;
+    *(float4*)(grad_ordered + (int64_t)p * L1 + HALF + col) = d1;
+}
+"""
+
+
+def prologue_u8_ordered_kernel(l1_size: int):
+    nthreads = forward_q16_ordered_threads(l1_size)
+    src = (
+        _TYPES
+        + _defines(L1=l1_size, HALF=l1_size // 2, NTHREADS=nthreads)
+        + _PROLOGUE_U8_ORDERED_SRC
+    )
+    return compile_kernel(
+        ("tiled_prologue_u8_ord", l1_size),
+        src,
+        "prologue_u8_ordered",
+    )
+
+
+_SCATTER_ORDERED_SRC = r"""
+typedef float2 GV;
+#if CPL != 2
+#error "GV must hold CPL floats"
+#endif
+#define NO_ROW 0xFFFFFFFFu
+
+static __device__ __forceinline__ GV lane_gradient_ord(const float* Gsh, const uint32_t key, const int lane)
+{
+    const int l = (int)(key & ((1u << LOCAL_BITS) - 1));
+    return *(const GV*)(Gsh + l * SLICE + lane * CPL);
+}
+
+static __device__ __forceinline__ void flush_row_ord(float* __restrict__ grad_weight, const uint32_t row,
+                                                     const int32_t col, float* acc)
+{
+    float* gw = grad_weight + (int64_t)row * L1 + col;
+#pragma unroll
+    for (int c = 0; c < CPL; ++c) {
+#if SKIP_ZERO
+        if (acc[c] != 0.0f) {
+            atomicAdd(gw + 32 * c, acc[c]);
+            acc[c] = 0.0f;
+        }
+#else
+        atomicAdd(gw + 32 * c, acc[c]);
+        acc[c] = 0.0f;
+#endif
+    }
+}
+
+// Same fast LDS.64 tiled scatter as tiled_scatter, but step 1 reads grad_ordered sequentially
+// with coalesced float4 loads (no order[] indirection or Gw/Gb split).
+// When ROW_RANGE is enabled, binary-searches the tile's sorted keys for [row_lo, row_hi) so
+// multi-GPU DDP can overlap NCCL AllReduce of finished feature segments with remaining scatter.
+extern "C" __global__ void __launch_bounds__(NWARPS * 32) tiled_scatter_ordered(
+    const float* __restrict__ G_ord,
+    const int32_t* __restrict__ tile_start,
+    const uint32_t* __restrict__ e_key,
+    float* __restrict__ grad_weight,
+    float* __restrict__ grad_bias,
+    const int32_t n_lists,
+    const uint32_t row_lo,
+    const uint32_t row_hi,
+    const int32_t do_bias
+) {
+    extern __shared__ float Gsh[];  // TILE * SLICE + NWARPS * 32 keys
+    const int32_t tile = blockIdx.x, slice = blockIdx.y;
+    const int32_t col0 = slice * SLICE;
+
+    int32_t e0 = tile_start[tile], e1 = tile_start[tile + 1];
+    if (row_lo > 0u || row_hi < 0xFFFFFFFFu) {
+        // Binary search sorted e_key[e0..e1) for [row_lo << LOCAL_BITS, row_hi << LOCAL_BITS).
+        const uint32_t klo = row_lo << LOCAL_BITS;
+        const uint32_t khi = row_hi << LOCAL_BITS;
+        int32_t lo = e0, hi = e1;
+        while (lo < hi) {
+            int32_t mid = (lo + hi) >> 1;
+            if (e_key[mid] < klo) lo = mid + 1;
+            else hi = mid;
+        }
+        e0 = lo;
+        hi = e1;
+        while (lo < hi) {
+            int32_t mid = (lo + hi) >> 1;
+            if (e_key[mid] < khi) lo = mid + 1;
+            else hi = mid;
+        }
+        e1 = lo;
+        if (e0 >= e1 && !do_bias) return;
+    }
+
+    // 1. Sequential coalesced float4 loads of TILE x SLICE floats into GV-interleaved Gsh.
+    const int NT = NWARPS * 32;
+    const int SLICE4 = SLICE >> 2;
+    const int TOTAL4 = TILE * SLICE4;
+    const int PF4 = (TOTAL4 + NT - 1) / NT;
+    float4 v4[PF4];
+#pragma unroll
+    for (int k = 0; k < PF4; ++k) {
+        const int idx4 = threadIdx.x + k * NT;
+        if (idx4 < TOTAL4) {
+            const int l = idx4 / SLICE4;
+            const int c4 = (idx4 - l * SLICE4) << 2;
+            const int32_t p = tile * TILE + l;
+            v4[k] = p < n_lists
+                ? __ldg((const float4*)(G_ord + (int64_t)p * L1 + col0 + c4))
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PF4; ++k) {
+        const int idx4 = threadIdx.x + k * NT;
+        if (idx4 < TOTAL4) {
+            const int l = idx4 / SLICE4;
+            const int c4 = (idx4 - l * SLICE4) << 2;
+            float* dst = Gsh + l * SLICE;
+            dst[((c4 + 0) & 31) * CPL + ((c4 + 0) >> 5)] = v4[k].x;
+            dst[((c4 + 1) & 31) * CPL + ((c4 + 1) >> 5)] = v4[k].y;
+            dst[((c4 + 2) & 31) * CPL + ((c4 + 2) >> 5)] = v4[k].z;
+            dst[((c4 + 3) & 31) * CPL + ((c4 + 3) >> 5)] = v4[k].w;
+        }
+    }
+    __syncthreads();
+
+    // 2. Bias gradient: column sums of the tile.
+    if (do_bias && threadIdx.x < SLICE) {
+        float s = 0.0f;
+        const int pc = (threadIdx.x & 31) * CPL + (threadIdx.x >> 5);
+        for (int l = 0; l < TILE; ++l) s += Gsh[l * SLICE + pc];
+        if (s != 0.0f) atomicAdd(&grad_bias[col0 + threadIdx.x], s);
+    }
+
+    if (e0 >= e1) return;
+
+    // 3. Row segments: warp w walks part w of the tile's sorted entry stream.
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    uint32_t* ksh = (uint32_t*)(Gsh + TILE * SLICE) + warp * 32;
+    const int32_t per = (e1 - e0 + NWARPS - 1) / NWARPS;
+    const int32_t s = e0 + warp * per;
+    const int32_t e = min(s + per, e1);
+    float acc[CPL];
+#pragma unroll
+    for (int c = 0; c < CPL; ++c) acc[c] = 0.0f;
+    uint32_t cur = NO_ROW;
+    const int U = 8;
+    uint32_t nextkey = (s + lane < e) ? __ldg(&e_key[s + lane]) : 0u;
+    for (int32_t base = s; base < e; base += 32) {
+        const int32_t nk = min(32, e - base);
+        const uint32_t mykey = nextkey;
+        nextkey = (base + 32 + lane < e) ? __ldg(&e_key[base + 32 + lane]) : 0u;
+        __syncwarp();
+        ksh[lane] = mykey;
+        __syncwarp();
+        int j = 0;
+        for (; j + U <= nk; j += U) {
+            uint32_t key[U];
+            GV gv[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                key[u] = ksh[j + u];
+                gv[u] = lane_gradient_ord(Gsh, key[u], lane);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const uint32_t row = key[u] >> LOCAL_BITS;
+                if (row != cur) {
+                    if (cur != NO_ROW) flush_row_ord(grad_weight, cur, col0 + lane, acc);
+                    cur = row;
+                }
+                const float* g = (const float*)&gv[u];
+#pragma unroll
+                for (int c = 0; c < CPL; ++c) acc[c] += g[c];
+            }
+        }
+        for (; j < nk; ++j) {
+            const uint32_t key = ksh[j];
+            const uint32_t row = key >> LOCAL_BITS;
+            if (row != cur) {
+                if (cur != NO_ROW) flush_row_ord(grad_weight, cur, col0 + lane, acc);
+                cur = row;
+            }
+            const GV gv = lane_gradient_ord(Gsh, key, lane);
+            const float* g = (const float*)&gv;
+#pragma unroll
+            for (int c = 0; c < CPL; ++c) acc[c] += g[c];
+        }
+    }
+    if (cur != NO_ROW) flush_row_ord(grad_weight, cur, col0 + lane, acc);
+}
+"""
+
+
+def scatter_ordered_shared_bytes(
+    columns_per_block: int = COLUMNS_PER_BLOCK,
+    warps_per_block: int = WARPS_PER_BLOCK,
+) -> int:
+    return TILE_LISTS * columns_per_block * 4 + warps_per_block * 32 * 4
+
+
+def scatter_ordered_kernel(
+    l1_size: int,
+    columns_per_block: int = COLUMNS_PER_BLOCK,
+    warps_per_block: int = WARPS_PER_BLOCK,
+    skip_zero: bool = False,
+):
+    shared_bytes = scatter_ordered_shared_bytes(columns_per_block, warps_per_block)
+    src = (
+        _TYPES
+        + _defines(
+            TILE=TILE_LISTS,
+            SLICE=columns_per_block,
+            CPL=columns_per_block // 32,
+            NWARPS=warps_per_block,
+            LOCAL_BITS=LOCAL_BITS,
+            L1=l1_size,
+            SKIP_ZERO=1 if skip_zero else 0,
+        )
+        + _SCATTER_ORDERED_SRC
+    )
+    return compile_kernel(
+        ("tiled_scatter_ord", l1_size, columns_per_block, warps_per_block, skip_zero),
+        src,
+        "tiled_scatter_ordered",
+        dynamic_shared=shared_bytes,
     )

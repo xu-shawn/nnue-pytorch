@@ -14,6 +14,8 @@ import torch
 import triton as tr
 import triton.language as tl
 
+from .grouped_linear_cuda import cuda_tf32_applicable, grouped_linear_cuda
+
 _route_kernels = {}
 
 
@@ -385,7 +387,6 @@ def grouped_l1_applicable(x, weight, bias, count: int) -> bool:
     )
 
 
-@torch.compiler.disable
 def grouped_l1(x, weight, bias, indices, count=8):
     """FP32 K→N linear, 1 <= N <= 128, 1 <= count <= 256; indices in [0, count).
 
@@ -393,4 +394,12 @@ def grouped_l1(x, weight, bias, indices, count=8):
     to a dense K→(count*N) linear followed by selection. First-order training only,
     as with the custom feature transformer. The caller handles other shapes.
     """
+    n = weight.shape[0] // count if count > 0 else 0
+    if n == 1 and cuda_tf32_applicable(x, weight, bias, count):
+        return grouped_linear_cuda(x, weight, bias, indices, count)
+    return _grouped_l1_triton(x, weight, bias, indices, count)
+
+
+@torch.compiler.disable
+def _grouped_l1_triton(x, weight, bias, indices, count=8):
     return _GroupedLinear.apply(x, weight, bias, indices, count)
