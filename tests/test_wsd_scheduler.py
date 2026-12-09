@@ -81,3 +81,51 @@ def test_wsd_checkpoint_resume_exact():
         assert math.isclose(
             opt_a.param_groups[0]["lr"], opt_b.param_groups[0]["lr"], rel_tol=1e-12
         )
+
+
+def test_wsd_sqrt_and_linear_shapes_and_resume():
+    for shape in ("sqrt", "linear"):
+        p_a = torch.nn.Parameter(torch.zeros(4))
+        p_b = torch.nn.Parameter(torch.zeros(4))
+        opt_a = torch.optim.AdamW([{"params": [p_a], "lr": 4e-4}])
+        opt_b = torch.optim.AdamW([{"params": [p_b], "lr": 4e-4}])
+        cfg = LRSchedulerConfig(
+            lr_schedule="wsd",
+            wsd_decay_pct=0.45,
+            wsd_shape=shape,
+            one_cycle_steps=100,
+            one_cycle_warmup_pct=0.05,
+            one_cycle_start_div=25,
+            one_cycle_final_div=1e3,
+        )
+        sched_a = setup_lr_scheduler(opt_a, cfg)["scheduler"]
+        sched_b = setup_lr_scheduler(opt_b, cfg)["scheduler"]
+
+        lrs = [opt_a.param_groups[0]["lr"]]
+        for s in range(1, 105):
+            opt_a.step()
+            sched_a.step()
+            lrs.append(opt_a.param_groups[0]["lr"])
+            if s == 70:
+                sched_b.load_state_dict(sched_a.state_dict())
+            elif s > 70:
+                opt_b.step()
+                sched_b.step()
+                assert math.isclose(
+                    opt_a.param_groups[0]["lr"], opt_b.param_groups[0]["lr"], rel_tol=1e-12
+                )
+
+        # Plateau at peak lr
+        for s in range(5, 55):
+            assert math.isclose(lrs[s], 4e-4, rel_tol=1e-6)
+        # Monotone decay
+        for s in range(55, 100):
+            assert lrs[s] <= lrs[s - 1] + 1e-12
+        # sqrt decays faster initially than linear (1 - sqrt(t) < 1 - t for 0 < t < 1)
+        expected_min = 4e-4 / (25 * 1e3)
+        mid_t = (77 - 55) / (99 - 55)
+        expected_mid_s = 1.0 - math.sqrt(mid_t) if shape == "sqrt" else 1.0 - mid_t
+        expected_mid = expected_min + (4e-4 - expected_min) * expected_mid_s
+        assert math.isclose(lrs[77], expected_mid, rel_tol=1e-6)
+        assert math.isclose(lrs[99], expected_min, rel_tol=1e-6)
+        assert math.isclose(lrs[104], expected_min, rel_tol=1e-6)
