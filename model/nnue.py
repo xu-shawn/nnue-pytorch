@@ -244,6 +244,31 @@ class NNUE(nn.Module):
                 }
             )
 
+        # Hierarchical factor tables (--ft-hier-factors) train at hier_virtual_lr_mult of the LR of their
+        # rows. The K32H3 table shared by all buckets gives up what its two sub-tables take, so that the
+        # summed step of a row stays what it is without them.
+        if self.model.input.hier_factors:
+            hier_mult = optimizer_config.hier_virtual_lr_mult
+            hier_lr = {}
+            for f in self.model.input.features:
+                tables = [table for table, _ in f.virtual_factors()]
+                lr = LRs[0]
+                if hasattr(f, "virtual_weight"):
+                    hier_lr[id(f.virtual_weight)] = lr * max(
+                        0.25, 1.0 - 2.0 * hier_mult
+                    )
+                elif type(f).__name__ == "FullThreats":
+                    lr = lr * threat_mult
+                for table in tables:
+                    hier_lr.setdefault(id(table), lr * hier_mult)
+            virtual = train_params[1]["params"]
+            train_params[1]["params"] = [p for p in virtual if id(p) not in hier_lr]
+            train_params += [
+                {"params": [p], "lr": hier_lr[id(p)], "weight_decay": virtual_ft_wd}
+                for p in virtual
+                if id(p) in hier_lr
+            ]
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 

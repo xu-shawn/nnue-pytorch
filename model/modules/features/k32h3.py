@@ -37,61 +37,32 @@ class K32H3(InputFeature):
     NUM_BUCKETS = NUM_KING_BUCKETS * NUM_STATES  # 96
     NUM_INPUTS = NUM_PLANES * NUM_BUCKETS  # 73,728
     NUM_INPUTS_VIRTUAL = NUM_PLANES  # 768
+    GRID = (NUM_STATES, NUM_KING_BUCKETS, NUM_PLANES)  # the order of the rows
 
     # Export size uses 11 piece types (704 * 96 = 67,584)
     NUM_REAL_FEATURES = 704 * NUM_BUCKETS  # 67,584
     EXPORT_WEIGHT_DTYPE = torch.int8
 
-    def __init__(self, num_outputs: int):
+    def __init__(self, num_outputs: int, hier_factors: bool = False):
         super().__init__()
 
         self.num_outputs = num_outputs
         self.weight = nn.Parameter(
             torch.empty(self.NUM_INPUTS, num_outputs, dtype=torch.float32)
         )
-        self.virtual_weight = nn.Parameter(
-            torch.zeros(self.NUM_INPUTS_VIRTUAL, num_outputs, dtype=torch.float32)
-        )
+        # One table is shared by all buckets, and with hier_factors one more by the states of each
+        # king bucket and one by the king buckets of each state.
+        states, kings, planes = self.GRID
+        self.add_factor("virtual_weight", shape=(1, 1, planes))
+        if hier_factors:
+            self.add_factor("virtual_king_weight", shape=(1, kings, planes))
+            self.add_factor("virtual_block_weight", shape=(states, 1, planes))
 
         self.reset_parameters()
 
     @classmethod
     def own_king_square(cls, bucket: int) -> int:
         return InverseKingBuckets[bucket % cls.NUM_KING_BUCKETS]
-
-    def virtual_layout(self) -> tuple[torch.Tensor, int]:
-        return self.virtual_weight, self.NUM_BUCKETS
-
-    @torch.no_grad()
-    def coalesce(self) -> None:
-        self.weight.add_(self.virtual_weight.repeat(self.NUM_BUCKETS, 1))
-        self.zero_virtual_weights()
-
-    @torch.no_grad()
-    def zero_virtual_weights(self) -> None:
-        self.virtual_weight.zero_()
-
-    @torch.no_grad()
-    def init_weights(self) -> None:
-        """Initialize virtual weights to zero."""
-        self.zero_virtual_weights()
-
-    def clip_weights(self, quantization) -> None:
-        p_data_fp32 = self.weight.data
-        min_weight, max_weight = quantization.get_ft_weight_bounds(
-            self.EXPORT_WEIGHT_DTYPE
-        )
-
-        virtual_params = self.virtual_weight.data
-
-        # Reshape to (NUM_BUCKETS, NUM_PLANES, L1) and broadcast virtual weights
-        # in-place to avoid allocating ~600MB of temporary tensors during clipping.
-        p_view = p_data_fp32.view(self.NUM_BUCKETS, self.NUM_PLANES, -1)
-        v_view = virtual_params.view(1, self.NUM_PLANES, -1)
-
-        p_view.add_(v_view)
-        p_view.clamp_(min_weight, max_weight)
-        p_view.sub_(v_view)
 
     @torch.no_grad()
     def get_export_weights(self) -> torch.Tensor:
