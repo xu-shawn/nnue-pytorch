@@ -16,9 +16,9 @@ from .optimizers import (
     OptimizerConfig,
     RangerLiteConfig,
     RangerLiteWrapper,
-    SafeOneCycleLR,
     ScheduleFreeConfig,
     ScheduleFreeWrapper,
+    WSDScheduler,
 )
 from .quantize import QuantizationConfig
 from .utils import (
@@ -44,9 +44,9 @@ __all__ = [
     "QuantizationConfig",
     "RangerLiteConfig",
     "RangerLiteWrapper",
-    "SafeOneCycleLR",
     "ScheduleFreeConfig",
     "ScheduleFreeWrapper",
+    "WSDScheduler",
     "add_feature_args",
     "get_available_features",
     "get_feature_cls",

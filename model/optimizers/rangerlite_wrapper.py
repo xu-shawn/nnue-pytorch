@@ -52,8 +52,7 @@ class RangerLiteWrapper:
             use_stable_weight_decay=self.config.ranger_stable_weight_decay,
         )
 
-        scheduler = setup_lr_scheduler(self.optimizer, self.config)
-        return [self.optimizer], [scheduler]
+        return [self.optimizer], setup_lr_scheduler(self.optimizer, self.config)
 
     def switch_to_train(self, force=False):
         if (force or self.needs_train_flip) and not self.legacy_mode:

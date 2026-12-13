@@ -128,13 +128,7 @@ def _normalize_optimizer_and_schedulers(optimizer_and_schedulers):
     elif not isinstance(schedulers, list):
         schedulers = [schedulers]
 
-    normalized_schedulers = []
-    for sch in schedulers:
-        if isinstance(sch, dict):
-            sch = sch.get("scheduler", sch)
-        normalized_schedulers.append(sch)
-
-    return optimizer, normalized_schedulers
+    return optimizer, schedulers
 
 
 def prepare_stack_table(args) -> None:

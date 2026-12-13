@@ -38,8 +38,7 @@ class AdamWWrapper:
             fused=self.config.adamw_fused,
         )
 
-        scheduler = setup_lr_scheduler(self.optimizer, self.config)
-        return [self.optimizer], [scheduler]
+        return [self.optimizer], setup_lr_scheduler(self.optimizer, self.config)
 
     def switch_to_train(self, force=False):
         pass

@@ -1,6 +1,5 @@
 import pytest
 import torch
-from torch.optim.lr_scheduler import StepLR
 
 from model import NNUE, NNUEConfig
 from model.optimizers import (
@@ -8,8 +7,8 @@ from model.optimizers import (
     AdamWWrapper,
     OptimizerConfig,
     RangerLiteWrapper,
-    SafeOneCycleLR,
     ScheduleFreeWrapper,
+    WSDScheduler,
 )
 
 ALL_OPTIMIZERS = ["rangerlite", "ranger21", "schedulefree", "adamw"]
@@ -45,7 +44,7 @@ def test_optimizer_config_wrapper_instantiation(optimizer_name):
 
 @pytest.mark.parametrize("optimizer_name", ALL_OPTIMIZERS)
 def test_wrapper_configure_optimizers(optimizer_name):
-    config = OptimizerConfig(optimizer_name=optimizer_name)
+    config = OptimizerConfig(optimizer_name=optimizer_name, wsd_steps=500)
     wrapper = config.get_optimizer_wrapper()
     train_params = create_dummy_train_params()
 
@@ -117,25 +116,19 @@ def test_nnue_integration_all_optimizers(optimizer_name):
 
 @pytest.mark.parametrize("optimizer_name", ["rangerlite", "ranger21", "adamw"])
 def test_lr_scheduler_options(optimizer_name):
-    # StepLR test (one_cycle_steps <= 0)
-    step_config = OptimizerConfig(
-        optimizer_name=optimizer_name, one_cycle_steps=0, gamma=0.95
-    )
-    wrapper = step_config.get_optimizer_wrapper()
+    # Constant learning rate (wsd_steps <= 0)
+    constant_config = OptimizerConfig(optimizer_name=optimizer_name, wsd_steps=0)
+    wrapper = constant_config.get_optimizer_wrapper()
     train_params = create_dummy_train_params()
     _, schedulers = wrapper.configure_optimizers(train_params)
-    assert isinstance(schedulers[0], StepLR)
-    assert schedulers[0].gamma == 0.95
+    assert schedulers == []
 
-    # OneCycleLR test (one_cycle_steps > 0)
-    one_cycle_config = OptimizerConfig(
-        optimizer_name=optimizer_name, one_cycle_steps=500
-    )
-    wrapper = one_cycle_config.get_optimizer_wrapper()
+    # Warmup-stable-decay schedule (wsd_steps > 0)
+    wsd_config = OptimizerConfig(optimizer_name=optimizer_name, wsd_steps=500)
+    wrapper = wsd_config.get_optimizer_wrapper()
     _, schedulers = wrapper.configure_optimizers(train_params)
-    assert isinstance(schedulers[0], dict)
-    assert isinstance(schedulers[0]["scheduler"], SafeOneCycleLR)
-    assert schedulers[0]["interval"] == "step"
+    assert isinstance(schedulers[0], WSDScheduler)
+    assert schedulers[0].total_steps == 500
 
 
 def test_schedulefree_specific_options():
@@ -152,8 +145,7 @@ def test_adamw_config_defaults_and_options():
     assert config.adamw_beta2 == 0.999
     assert config.adamw_eps == 1.0e-8
     assert config.adamw_fused is True
-    assert config.gamma == 0.992
-    assert config.one_cycle_steps == 0
+    assert config.wsd_steps == 0
 
     adamw_config = OptimizerConfig(
         optimizer_name="adamw",

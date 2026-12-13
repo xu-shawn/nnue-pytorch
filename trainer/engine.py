@@ -59,19 +59,6 @@ def init_distributed(
     return rank, world_size, local_rank
 
 
-def is_one_cycle(scheduler: Any) -> bool:
-    """Return True if *scheduler* should be stepped per optimizer step."""
-    if isinstance(scheduler, dict):
-        scheduler = scheduler.get("scheduler", scheduler)
-    if scheduler is None:
-        return False
-    if isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR):
-        return True
-    # The project wraps OneCycleLR in SafeOneCycleLR.
-    name = scheduler.__class__.__name__
-    return "OneCycleLR" in name
-
-
 def _unwrap_module(module: nn.Module) -> nn.Module:
     """Strip DDP and torch.compile() wrappers until the original module."""
     while isinstance(module, DDP):
@@ -142,14 +129,7 @@ class SimpleTrainer:
         self.num_val_batches: int | None = None
         self.callback_metrics: dict = {}
 
-        # Normalise scheduler list: the project returns either a scheduler or a
-        # dict of the form {"scheduler": scheduler, "interval": "step"}.
-        self._schedulers: list[Any] = []
-        for sch in schedulers or []:
-            if isinstance(sch, dict):
-                self._schedulers.append(sch.get("scheduler", sch))
-            else:
-                self._schedulers.append(sch)
+        self._schedulers: list[Any] = list(schedulers or [])
 
         # Move model to the target device and, in multi-process settings, wrap
         # the inner NNUEModel with DDP.  Gradients all-reduce through the model
@@ -348,10 +328,8 @@ class SimpleTrainer:
 
             self.optimizer.step()
 
-            # Step OneCycleLR-style schedulers every optimizer step.
             for sch in self._schedulers:
-                if is_one_cycle(sch):
-                    sch.step()
+                sch.step()
 
             self.global_step += 1
 
@@ -396,11 +374,6 @@ class SimpleTrainer:
         if hasattr(self.model, "on_train_epoch_end"):
             self.model.on_train_epoch_end()
         self._call_callbacks("on_train_epoch_end", self)
-
-        # Step epoch-interval schedulers (e.g. StepLR) once per epoch.
-        for sch in self._schedulers:
-            if not is_one_cycle(sch):
-                sch.step()
 
     # ------------------------------------------------------------------
     # Validation loop
