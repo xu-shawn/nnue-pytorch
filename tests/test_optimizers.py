@@ -252,19 +252,18 @@ def test_virtual_ft_weight_decay_and_pruning():
 
     res = model_k32h3.configure_optimizers()
     opt = res[0][0]
-    # Check that virtual weights group exists with correct weight decay
+    # Check that the virtual weights are in groups with the correct weight decay
     found_real = False
-    found_virtual = False
+    found_virtual = []
     for group in opt.param_groups:
         assert len(group["params"]) > 0, "Empty parameter group was not pruned!"
         if group["weight_decay"] == 0.01:
             found_real = True
             assert group["params"] == real_ft
         elif group["weight_decay"] == 0.05:
-            found_virtual = True
-            assert group["params"] == virtual_ft
+            found_virtual += group["params"]
     assert found_real
-    assert found_virtual
+    assert {id(p) for p in found_virtual} == {id(p) for p in virtual_ft}
 
     # Test architecture without virtual weights (pruning empty group)
     config_no_virt = NNUEConfig(

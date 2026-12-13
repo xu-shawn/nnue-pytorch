@@ -323,9 +323,9 @@ def init_random_weights(model: M.NNUEModel) -> None:
             )
             f.weight.data.uniform_(min_w * 1.2, max_w * 1.2)
             touched.add(id(f.weight))
-            if hasattr(f, "virtual_weight") and f.virtual_weight is not None:
-                f.virtual_weight.data.uniform_(min_w * 1.2, max_w * 1.2)
-                touched.add(id(f.virtual_weight))
+            for table, _ in f.virtual_factors():
+                table.data.uniform_(min_w * 1.2, max_w * 1.2)
+                touched.add(id(table))
 
         model.input.bias.data.uniform_(-1.0, 1.0)
         touched.add(id(model.input.bias))

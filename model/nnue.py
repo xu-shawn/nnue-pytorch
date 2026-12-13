@@ -221,7 +221,7 @@ class NNUE(nn.Module):
         threat_mult = optimizer_config.threat_lr_mult
         if (bucket_mult, threat_mult) != (1.0, 1.0):
             features = self.model.input.features
-            bucketed = {id(f.weight) for f in features if hasattr(f, "virtual_weight")}
+            bucketed = {id(f.weight) for f in features if f.NUM_BUCKETS > 1}
             threats = {
                 id(f.weight) for f in features if type(f).__name__ == "FullThreats"
             }
@@ -243,6 +243,28 @@ class NNUE(nn.Module):
                     "weight_decay": ft_wd,
                 }
             )
+
+        # The factor tables of a feature named with ^ train at factor_lr_mult of the LR of its rows.
+        # K32H3's table shared by all buckets has the FT rate less what its two sub-tables take.
+        factor_mult = optimizer_config.factor_lr_mult
+        factor_lr = {}
+        for f in self.model.input.features:
+            lr = LRs[0]
+            if hasattr(f, "virtual_weight"):
+                factor_lr[id(f.virtual_weight)] = lr * max(
+                    0.25, 1.0 - 2.0 * factor_mult
+                )
+            elif type(f).__name__ == "FullThreats":
+                lr = lr * threat_mult
+            for table, _ in f.virtual_factors():
+                factor_lr.setdefault(id(table), lr * factor_mult)
+        virtual = train_params[1]["params"]
+        train_params[1]["params"] = [p for p in virtual if id(p) not in factor_lr]
+        train_params += [
+            {"params": [p], "lr": factor_lr[id(p)], "weight_decay": virtual_ft_wd}
+            for p in virtual
+            if id(p) in factor_lr
+        ]
 
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict

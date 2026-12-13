@@ -1,17 +1,20 @@
 """One-pass merge + fake quantization of the feature-transformer weight.
 
-``ComposedFeatureTransformer.merged_weight_and_bias(fake_quantize_weights=True)`` builds the effective
-weight as ``cat([w, w_k + virtual.repeat(NB, 1), ...])`` and fake-quantizes it with the STE
+``ComposedFeatureTransformer.merged_weight_and_bias`` builds the effective weight as
+``cat([f.merged_weight() for f in features])``, each ``weight + table[row_map] + ...`` over the feature's
+virtual weight tables (InputFeature.virtual_factors), and fake-quantizes it with the STE
 ``hard + (x - x.detach())``. For the default model that is a ~570 MB tensor, and the chain of
-repeat / add / cat / mul / round / div / sub / add makes about eight full passes over it every step,
-plus their backward. Here one kernel writes ``round((w + v) * s) * (1 / s)`` per feature segment
+gather / add / cat / mul / round / div / sub / add makes about eight full passes over it every step,
+plus their backward. Here one kernel writes ``round((w + v0 + v1 + ...) * s) * (1 / s)`` per feature
 straight into the merged tensor, and the backward hands each weight its slice of the merged gradient
-(the STE gradient is the identity) and reduces the virtual weight's slice over the buckets.
+(the STE gradient is the identity) and each table that slice summed over the rows sharing it
+(InputFeature.factor_grads).
 
-The result is bit-identical to the reference chain: PyTorch's CUDA ``mul``/``div`` by a Python scalar
-compute in fp32 with ``float(s)`` and ``float(1) / float(s)``, ``round`` is round-half-to-even
-(``rint``), ``x - x.detach()`` is exactly zero, and the virtual gradient is the same
-``view(NB, nv, L).sum(0)`` that ``repeat``'s backward performs.
+The result is bit-identical to the reference chain: the tables are added in the same order, PyTorch's
+CUDA ``mul``/``div`` by a Python scalar compute in fp32 with ``float(s)`` and ``float(1) / float(s)``,
+``round`` is round-half-to-even (``rint``) and ``x - x.detach()`` is exactly zero. The gradient of a
+table broadcast over the rows is the same sum that broadcasting's backward performs; that of a table
+with a row map is the same sum in another order.
 """
 
 from __future__ import annotations
@@ -21,21 +24,34 @@ import torch
 
 from ...cupy_utils import HAS_CUPY, compile_kernel, cupy_stream
 
+# Virtual weight tables per feature the kernel takes.
+MAX_FACTORS = 3
+
 _SRC = r"""
-// out = rint((w + v) * s) * inv, 16 B per access. Thread j owns float4 j of the virtual weight (or of
-// the whole segment when there is none) and walks the nb buckets, so each virtual element is read
-// once.
+#define ADD_FACTOR(v, m)                                           \
+    if (v != nullptr && m[r] >= 0) {                               \
+        const float4 a = v[(long long)m[r] * cols4 + c];           \
+        x.x = x.x + a.x; x.y = x.y + a.y; x.z = x.z + a.z; x.w = x.w + a.w; \
+    }
+
+// out = w + v0[m0] + v1[m1] + v2[m2] by rows (a table is skipped where its map is negative, and
+// altogether when its pointer is null), then rint(out * s) * inv when quantize is set. 16 B per access.
 extern "C" __global__ void merge_quant(float4* __restrict__ out, const float4* __restrict__ w,
-                                       const float4* __restrict__ v, int vn4, int nb,
-                                       float s, float inv) {
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < vn4; j += blockDim.x * gridDim.x) {
-        const float4 a = v != nullptr ? v[j] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int b = 0; b < nb; ++b) {
-            const long long i = (long long)b * vn4 + j;
-            float4 x = w[i];
-            if (v != nullptr) { x.x = x.x + a.x; x.y = x.y + a.y; x.z = x.z + a.z; x.w = x.w + a.w; }
-            out[i] = make_float4(rintf(x.x * s) * inv, rintf(x.y * s) * inv, rintf(x.z * s) * inv, rintf(x.w * s) * inv);
-        }
+                                       int rows, int cols4,
+                                       const float4* __restrict__ v0, const int* __restrict__ m0,
+                                       const float4* __restrict__ v1, const int* __restrict__ m1,
+                                       const float4* __restrict__ v2, const int* __restrict__ m2,
+                                       float s, float inv, int quantize) {
+    const int n4 = rows * cols4;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += blockDim.x * gridDim.x) {
+        const int r = i / cols4, c = i - r * cols4;
+        float4 x = w[i];
+        ADD_FACTOR(v0, m0)
+        ADD_FACTOR(v1, m1)
+        ADD_FACTOR(v2, m2)
+        if (quantize)
+            x = make_float4(rintf(x.x * s) * inv, rintf(x.y * s) * inv, rintf(x.z * s) * inv, rintf(x.w * s) * inv);
+        out[i] = x;
     }
 }
 """
@@ -43,26 +59,6 @@ extern "C" __global__ void merge_quant(float4* __restrict__ out, const float4* _
 
 # Grid of the kernel's grid-stride loop: enough blocks to occupy the GPU; the loop covers the rest.
 _MAX_BLOCKS = 82 * 16
-
-
-def segments_of(features):
-    """[(weight, virtual_weight or None, num_buckets)] for the feature set, from the layout each feature
-    declares (InputFeature.virtual_layout), or None when some feature merges its weight another way
-    (then the caller uses merged_weight())."""
-    segs = []
-    for f in features:
-        w = f.weight
-        layout = f.virtual_layout()
-        if layout is not None:
-            v, nb = layout
-            if w.shape[0] != v.shape[0] * nb or w.shape[1:] != v.shape[1:]:
-                return None
-            segs.append((w, v, nb))
-        elif f.merged_weight() is w:
-            segs.append((w, None, 1))
-        else:
-            return None
-    return segs
 
 
 def _float4_addressable(t: torch.Tensor) -> bool:
@@ -78,79 +74,75 @@ def _float4_addressable(t: torch.Tensor) -> bool:
     )
 
 
-def usable(segs) -> bool:
-    """Whether the kernel can merge these segments; otherwise the caller uses the reference chain."""
-    return (
-        HAS_CUPY
-        and segs is not None
-        and all(
-            _float4_addressable(w) and (v is None or _float4_addressable(v))
-            for w, v, _ in segs
-        )
+def usable(features) -> bool:
+    """Whether the kernel can merge the weights of these features; otherwise the caller uses the
+    reference chain."""
+    return HAS_CUPY and all(
+        _float4_addressable(f.weight)
+        and len(f.virtual_factors()) <= MAX_FACTORS
+        and all(_float4_addressable(table) for table, _ in f.virtual_factors())
+        for f in features
     )
 
 
 class _MergeFakeQuant(torch.autograd.Function):
+    """params: the weight of every feature, each followed by its virtual weight tables."""
+
     @staticmethod
     @torch.compiler.disable
-    def forward(ctx, scale, layout, *params):
+    def forward(ctx, scale, quantize, features, *params):
         s = np.float32(scale)
         inv = np.float32(1.0) / s
-        rows = sum(params[i].shape[0] for i, (has_v, _) in _iter_layout(layout))
         cols = params[0].shape[1]
-        out = torch.empty(rows, cols, device=params[0].device, dtype=torch.float32)
+        out = torch.empty(
+            sum(f.weight.shape[0] for f in features),
+            cols,
+            device=params[0].device,
+            dtype=torch.float32,
+        )
         r0 = 0
         with cupy_stream(out.device):
             kernel = compile_kernel(("merge_quant",), _SRC, "merge_quant")
-            for i, (has_v, nb) in _iter_layout(layout):
-                w = params[i]
+            for f in features:
+                w = f.weight
                 if w.numel():
-                    v = params[i + 1] if has_v else None
-                    # float4s of the virtual weight, or of the whole weight when there is none
-                    n4 = (w if v is None else v).numel() // 4
+                    n4 = w.numel() // 4
+                    ptrs = [
+                        t.data_ptr() for factor in f.virtual_factors() for t in factor
+                    ]
+                    ptrs += [0] * (2 * MAX_FACTORS - len(ptrs))
                     kernel(
                         (min((n4 + 255) // 256, _MAX_BLOCKS),),
                         (256,),
                         (
                             out[r0:].data_ptr(),
                             w.data_ptr(),
-                            0 if v is None else v.data_ptr(),
-                            np.int32(n4),
-                            np.int32(1 if v is None else nb),
+                            np.int32(w.shape[0]),
+                            np.int32(cols // 4),
+                            *ptrs,
                             s,
                             inv,
+                            np.int32(quantize),
                         ),
                     )
                 r0 += w.shape[0]
-        ctx.layout = layout
-        ctx.shapes = [p.shape for p in params]
+        ctx.features = features
         return out
 
     @staticmethod
     def backward(ctx, grad):
         grad = grad.contiguous()
-        grads = [None] * len(ctx.shapes)
+        grads = []
         r0 = 0
-        for i, (has_v, nb) in _iter_layout(ctx.layout):
-            nr = ctx.shapes[i][0]
-            g = grad[r0 : r0 + nr]
-            grads[i] = g
-            if has_v:
-                # the virtual weight is repeated over the buckets: sum its gradient over them
-                grads[i + 1] = g.view(nb, *ctx.shapes[i + 1]).sum(0)
-            r0 += nr
-        return (None, None, *grads)
+        for f in ctx.features:
+            g = grad[r0 : r0 + f.weight.shape[0]]
+            r0 += f.weight.shape[0]
+            grads += [g, *f.factor_grads(g)]
+        return (None, None, None, *grads)
 
 
-def _iter_layout(layout):
-    """layout: tuple of (has_virtual, num_buckets) per feature; params are w[, v] per feature in order."""
-    i = 0
-    for has_v, nb in layout:
-        yield i, (has_v, nb)
-        i += 2 if has_v else 1
-
-
-def merge_and_fake_quantize(segs, scale):
-    layout = tuple((v is not None, nb) for _, v, nb in segs)
-    params = [p for w, v, _ in segs for p in ((w, v) if v is not None else (w,))]
-    return _MergeFakeQuant.apply(scale, layout, *params)
+def merge_and_fake_quantize(features, scale, quantize: bool = True):
+    params = [
+        p for f in features for p in (f.weight, *(t for t, _ in f.virtual_factors()))
+    ]
+    return _MergeFakeQuant.apply(scale, quantize, features, *params)

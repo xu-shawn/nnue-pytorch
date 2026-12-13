@@ -71,18 +71,18 @@ class ComposedFeatureTransformer(nn.Module):
     ):
         b = self.bias
         if fake_quantize_weights:
-            segs = _fwq.segments_of(self.features)
-            if _fwq.usable(segs):
-                # one pass instead of cat + virtual add + STE chain; bit-identical (fused_weight_quant.py)
-                merged = _fwq.merge_and_fake_quantize(
-                    segs, self.quantization.weight_scales_dict["ft_weight"]
-                )
-                b = self.quantization.fake_quantize_weights(b, "ft_bias")
-                return merged, b
+            b = self.quantization.fake_quantize_weights(b, "ft_bias")
+        if _fwq.usable(self.features):
+            # one pass instead of cat + virtual add + STE chain; bit-identical (fused_weight_quant.py)
+            merged = _fwq.merge_and_fake_quantize(
+                self.features,
+                self.quantization.weight_scales_dict["ft_weight"],
+                fake_quantize_weights,
+            )
+            return merged, b
         merged = torch.cat([f.merged_weight() for f in self.features], dim=0)
         if fake_quantize_weights:
             merged = self.quantization.fake_quantize_weights(merged, "ft_weight")
-            b = self.quantization.fake_quantize_weights(b, "ft_bias")
 
         return merged, b
 
