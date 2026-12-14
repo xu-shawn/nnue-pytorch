@@ -1,5 +1,7 @@
 import ctypes
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 # Layer-stack keys of the default network (see --ls-keys)
 DEFAULT_LS_KEYS = "piececount:queen:pawnhalf:manyoffi"
@@ -53,6 +55,8 @@ class DataloaderSkipConfig:
     """Positions whose |score| is at least this are kept with probability `decided_accept`. 0 = disabled."""
     decided_accept: float = 0.3
     """Acceptance probability for positions at or above `decided_score`."""
+    score_map: str = ""
+    """File of score maps (a path relative to the repository works): the scores of the data files it names are sent through a curve per piece count as they are read, before any skipping, so that data labelled by another teacher comes on the scale of the rest. See score_maps/README.md."""
 
 
 @dataclass
@@ -164,6 +168,14 @@ class CDataloaderSkipConfig(ctypes.Structure):
             decided_score=config.decided_score,
             decided_accept=config.decided_accept,
         )
+        # the loader reads the maps itself and takes their path from the environment
+        if config.score_map:
+            path = Path(config.score_map)
+            if not path.is_absolute():
+                path = Path(__file__).resolve().parent.parent / path
+            os.environ["NNUE_SCORE_MAP"] = str(path)
+        else:
+            os.environ.pop("NNUE_SCORE_MAP", None)
 
 
 class CDataloaderDDPConfig(ctypes.Structure):

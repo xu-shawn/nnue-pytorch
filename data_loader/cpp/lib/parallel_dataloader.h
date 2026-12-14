@@ -115,7 +115,13 @@ THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *       world_size-th chunk of each file (chunk-level partitioning).
  */
 
+#include <array>
 #include <atomic>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
 #include <algorithm>
 #include <cstdio>
 #include <cassert>
@@ -353,6 +359,133 @@ namespace binpack
         bool m_stopped = false;
     };
 
+    // Score maps (NNUE_SCORE_MAP=<file>): the scores of the files a map names are sent through a
+    // piecewise-linear curve, one per piece count, as they are decoded and before any skipping, so
+    // that data labelled by another teacher is read on the scale of the rest. A line of the file is
+    //   <file pattern> <piece count> <score>:<mapped score> <score>:<mapped score> ...
+    // with the scores ascending; the pattern must occur in the file's path, and a * in it stands for
+    // any text. The first line whose pattern fits a file decides which lines apply to it. A piece
+    // count without a line of its own takes the nearest one. Skip marks (32002) are left alone.
+    struct ScoreMaps
+    {
+        static constexpr int NoScore = 32002;
+        static constexpr int MaxPieces = 32;
+
+        struct Group
+        {
+            std::string pattern;
+            std::array<std::vector<std::pair<float, float>>, MaxPieces + 1> byPieces;
+        };
+
+        std::vector<Group> groups;
+
+        [[nodiscard]] bool empty() const { return groups.empty(); }
+
+        static ScoreMaps fromEnvironment()
+        {
+            ScoreMaps maps;
+            const char* path = std::getenv("NNUE_SCORE_MAP");
+            if (path == nullptr || *path == '\0')
+                return maps;
+
+            std::ifstream file(path);
+            if (!file)
+                throw std::runtime_error(std::string("Cannot read the score map: ") + path);
+
+            std::string line;
+            while (std::getline(file, line))
+            {
+                if (line.empty() || line[0] == '#')
+                    continue;
+
+                std::istringstream in(line);
+                std::string pattern, knot;
+                int pieces = 0;
+                if (!(in >> pattern >> pieces) || pieces < 0 || pieces > MaxPieces)
+                    throw std::runtime_error("Bad score map line: " + line.substr(0, 60));
+
+                auto group = std::find_if(maps.groups.begin(), maps.groups.end(),
+                                          [&](const Group& g) { return g.pattern == pattern; });
+                if (group == maps.groups.end())
+                {
+                    maps.groups.emplace_back();
+                    group = std::prev(maps.groups.end());
+                    group->pattern = pattern;
+                }
+
+                auto& curve = group->byPieces[pieces];
+                while (in >> knot)
+                {
+                    const auto colon = knot.find(':');
+                    if (colon == std::string::npos)
+                        throw std::runtime_error("Bad score map knot: " + knot);
+                    const float x = std::stof(knot.substr(0, colon));
+                    const float y = std::stof(knot.substr(colon + 1));
+                    if (!curve.empty() && x <= curve.back().first)
+                        throw std::runtime_error("Score map knots must ascend: " + line.substr(0, 60));
+                    curve.emplace_back(x, y);
+                }
+                if (curve.empty())
+                    throw std::runtime_error("Score map line without knots: " + line.substr(0, 60));
+            }
+
+            // a piece count without a curve takes the nearest one
+            for (auto& g : maps.groups)
+                for (int p = 0; p <= MaxPieces; ++p)
+                    for (int d = 1; g.byPieces[p].empty() && d <= MaxPieces; ++d)
+                    {
+                        if (p - d >= 0 && !g.byPieces[p - d].empty())
+                            g.byPieces[p] = g.byPieces[p - d];
+                        else if (p + d <= MaxPieces && !g.byPieces[p + d].empty())
+                            g.byPieces[p] = g.byPieces[p + d];
+                    }
+
+            return maps;
+        }
+
+        // Index of the map of a file, or -1.
+        [[nodiscard]] int find(const std::string& path) const
+        {
+            for (std::size_t i = 0; i < groups.size(); ++i)
+            {
+                const std::string& pattern = groups[i].pattern;
+                std::size_t at = 0, from = 0;
+                bool fits = true;
+                while (fits && from <= pattern.size())
+                {
+                    const std::size_t star = std::min(pattern.find('*', from), pattern.size());
+                    const std::string part = pattern.substr(from, star - from);
+                    const std::size_t hit = path.find(part, at);
+                    fits = hit != std::string::npos;
+                    at = hit + part.size();
+                    from = star + 1;
+                }
+                if (fits)
+                    return static_cast<int>(i);
+            }
+            return -1;
+        }
+
+        [[nodiscard]] std::int16_t apply(int group, int pieces, std::int16_t score) const
+        {
+            if (score == NoScore)
+                return score;
+
+            const auto& curve = groups[group].byPieces[std::clamp(pieces, 0, MaxPieces)];
+            const float x = static_cast<float>(score);
+            if (x <= curve.front().first)
+                return static_cast<std::int16_t>(std::lround(curve.front().second));
+            if (x >= curve.back().first)
+                return static_cast<std::int16_t>(std::lround(curve.back().second));
+
+            const auto hi = std::upper_bound(curve.begin(), curve.end(), x,
+                                             [](float v, const std::pair<float, float>& k) { return v < k.first; });
+            const auto lo = std::prev(hi);
+            const float t = (x - lo->first) / (hi->first - lo->first);
+            return static_cast<std::int16_t>(std::lround(lo->second + t * (hi->second - lo->second)));
+        }
+    };
+
     struct CompressedTrainingDataEntryParallelReader
     {
         static constexpr std::size_t chunkSize = suggestedChunkSize;
@@ -379,10 +512,13 @@ namespace binpack
             m_rank(rank),
             m_world_size(world_size)
         {
+            m_scoreMaps = ScoreMaps::fromEnvironment();
+
             std::vector<std::uint64_t> sizes;
             for (const auto& path : paths)
             {
                 auto& file = m_inputFiles.emplace_back(path, om | std::ios_base::in);
+                m_fileScoreMap.push_back(m_scoreMaps.find(path));
 
                 if (!file.hasNextChunk()) [[unlikely]]
                 {
@@ -658,6 +794,10 @@ namespace binpack
                     if (readNs > kSlowReadWarnNs)
                         warnSlowRead(fileId, readNs);
 
+                    // the decoder has to know which file a chunk is from: one more byte at its end
+                    if (!m_scoreMaps.empty())
+                        chunk.push_back(static_cast<unsigned char>(m_fileScoreMap[fileId] + 1));
+
                     bool success = m_sharedChunkQueue.put(chunk, [this]() {
                         return this->m_stopFlag.load();
                     });
@@ -724,16 +864,20 @@ namespace binpack
                     }
                 } workerExit{this};
 
-                bool isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
+                int scoreMap = -1;
+                bool isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk, scoreMap);
 
                 while(!isEnd && !m_stopFlag.load())
                 {
-                    const auto e = m_chunkReader.next(m_chunk);
+                    auto e = m_chunkReader.next(m_chunk);
                     if (m_counter) ++preskip_count;
+
+                    if (scoreMap >= 0)
+                        e.score = m_scoreMaps.apply(scoreMap, static_cast<int>(e.pos.piecesBB().count()), e.score);
 
                     if (!m_chunkReader.hasNext(m_chunk))
                     {
-                        isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
+                        isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk, scoreMap);
                     }
 
                     if (!m_skipPredicate || !m_skipPredicate(e))
@@ -912,6 +1056,8 @@ namespace binpack
         // Per File Lock
         std::vector<std::unique_ptr<std::timed_mutex>> m_fileMutexes;
         std::function<bool(const TrainingDataEntry&)> m_skipPredicate;
+        ScoreMaps m_scoreMaps;
+        std::vector<int> m_fileScoreMap;
         nnue::UniquePositionCounter* m_counter = nullptr;
 
         // ---- Read balancing: sliding window + per-file claims ----
@@ -971,7 +1117,7 @@ namespace binpack
 
         thread_safe_types::ThreadLocalRegistry<LocalBuffer> m_bufferRegistry;
 
-        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, std::vector<unsigned char>& m_chunk)
+        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, std::vector<unsigned char>& m_chunk, int& scoreMap)
         {
             if (!m_chunkReader.hasNext(m_chunk))
             {
@@ -1000,6 +1146,11 @@ namespace binpack
 
                 if (success)
                 {
+                    if (!m_scoreMaps.empty())
+                    {
+                        scoreMap = static_cast<int>(m_chunk.back()) - 1;
+                        m_chunk.pop_back();
+                    }
                     m_chunkReader = ChunkReader{};
                     return false;
                 }
