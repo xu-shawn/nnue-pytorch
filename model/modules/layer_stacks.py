@@ -54,6 +54,12 @@ class LayerStacks(nn.Module):
         self.L1 = config.L1
         self.L2 = config.L2
         self.L3 = config.L3
+        self.ac0_mode = config.ac0_mode
+        self.ac1_mode = config.ac1_mode
+        assert self.ac0_mode in ("pair", "signed3"), self.ac0_mode
+        assert self.ac1_mode in ("pair", "signed3"), self.ac1_mode
+        self.ac0_mult = 3 if self.ac0_mode == "signed3" else 2
+        self.ac1_mult = 3 if self.ac1_mode == "signed3" else 2
         self.quantization = quantization
 
         # Factorizer only for the first layer because later
@@ -63,10 +69,16 @@ class LayerStacks(nn.Module):
         self.l1 = FactorizedStackedLinear(
             2 * self.L1 // 2, self.L2, raw_count, quantization, "ls_l1"
         )
-        self.l2 = StackedLinear(self.L2 * 2, self.L3, raw_count, quantization, "ls_l2")
+        self.l2 = StackedLinear(
+            self.L2 * self.ac0_mult, self.L3, raw_count, quantization, "ls_l2"
+        )
 
         self.output = StackedLinear(
-            self.L2 * 2 + self.L3 * 2, 1, raw_count, quantization, "ls_output"
+            self.L2 * self.ac0_mult + self.L3 * self.ac1_mult,
+            1,
+            raw_count,
+            quantization,
+            "ls_output",
         )
         if count != raw_count:
             for layer in (self.l1, self.l2, self.output):
@@ -83,6 +95,23 @@ class LayerStacks(nn.Module):
         self.register_buffer("stack_remap", stored[remap], persistent=False)
         self.register_buffer("stack_fallback", remap.clone())
 
+    def _apply_hidden_act(
+        self, x: torch.Tensor, mode: str, fake_quantize_acts: bool
+    ) -> torch.Tensor:
+        sqr = torch.pow(x, 2.0)
+        if fake_quantize_acts:
+            sqr = self.quantization.fake_quantize_ls_act(sqr)
+        sqr = sqr * self.quantization.sqr_crelu_correction_factor
+        pos = self.quantization.fake_quantize_ls_act(x) if fake_quantize_acts else x
+        if mode == "signed3":
+            neg = (
+                self.quantization.fake_quantize_ls_act(-x)
+                if fake_quantize_acts
+                else -x
+            )
+            return self.quantization.clip_ls_act(torch.cat([sqr, pos, neg], dim=1))
+        return self.quantization.clip_ls_act(torch.cat([sqr, pos], dim=1))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -94,34 +123,10 @@ class LayerStacks(nn.Module):
 
         # Extract the short-path skip connection before fake quantization
         l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
-        l1x_ = l1c_
-
-        l1_sqr = torch.pow(l1x_, 2.0)
-        if fake_quantize_acts:
-            l1_sqr = self.quantization.fake_quantize_ls_act(l1_sqr)
-
-        l1_sqr = l1_sqr * (self.quantization.sqr_crelu_correction_factor)
-
-        if fake_quantize_acts:
-            l1x_ = self.quantization.fake_quantize_ls_act(l1x_)
-
-        l1x_ = torch.cat([l1_sqr, l1x_], dim=1)
-        l1x_ = self.quantization.clip_ls_act(l1x_)
+        l1x_ = self._apply_hidden_act(l1c_, self.ac0_mode, fake_quantize_acts)
 
         l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
-        l2x_ = l2c_
-
-        l2_sqr = torch.pow(l2x_, 2.0)
-        if fake_quantize_acts:
-            l2_sqr = self.quantization.fake_quantize_ls_act(l2_sqr)
-
-        l2_sqr = l2_sqr * (self.quantization.sqr_crelu_correction_factor)
-
-        if fake_quantize_acts:
-            l2x_ = self.quantization.fake_quantize_ls_act(l2x_)
-
-        l2x_ = torch.cat([l2_sqr, l2x_], dim=1)
-        l2x_ = self.quantization.clip_ls_act(l2x_)
+        l2x_ = self._apply_hidden_act(l2c_, self.ac1_mode, fake_quantize_acts)
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 

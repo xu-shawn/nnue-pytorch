@@ -13,6 +13,10 @@ class LayerStacksConfig:
     """Size of second hidden layer."""
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
+    ac0_mode: Annotated[str, tyro.conf.arg(name="ac0-mode")] = "pair"
+    """Activation at L2: 'pair' ([Sqr(x), CReLU(x)] = 2*L2) or 'signed3' ([Sqr(x), CReLU(x), CReLU(-x)] = 3*L2)."""
+    ac1_mode: Annotated[str, tyro.conf.arg(name="ac1-mode")] = "pair"
+    """Activation at L3: 'pair' ([Sqr(x), CReLU(x)] = 2*L3) or 'signed3' ([Sqr(x), CReLU(x), CReLU(-x)] = 3*L3)."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )
