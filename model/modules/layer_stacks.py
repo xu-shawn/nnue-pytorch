@@ -60,6 +60,7 @@ class LayerStacks(nn.Module):
         assert self.ac1_mode in ("pair", "signed3"), self.ac1_mode
         self.ac0_mult = 3 if self.ac0_mode == "signed3" else 2
         self.ac1_mult = 3 if self.ac1_mode == "signed3" else 2
+        self.gated_head = config.gated_head
         self.quantization = quantization
 
         # Factorizer only for the first layer because later
@@ -73,9 +74,10 @@ class LayerStacks(nn.Module):
             self.L2 * self.ac0_mult, self.L3, raw_count, quantization, "ls_l2"
         )
 
+        out_dims = 16 if self.gated_head else 1
         self.output = StackedLinear(
             self.L2 * self.ac0_mult + self.L3 * self.ac1_mult,
-            1,
+            out_dims,
             raw_count,
             quantization,
             "ls_output",
@@ -131,6 +133,17 @@ class LayerStacks(nn.Module):
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 
         l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights)
+        if self.gated_head:
+            v0 = l3c_[:, 0:1]
+            v = l3c_[:, 1:8]
+            g = l3c_[:, 9:16]
+            if fake_quantize_acts:
+                g = self.quantization.fake_quantize_ls_act(g)
+            g = self.quantization.clip_ls_act(g)
+            gated = (v * g).sum(dim=1, keepdim=True)
+            if fake_quantize_acts:
+                gated = self.quantization.fake_quantize_gated_sum(gated)
+            l3c_ = v0 + gated
 
         if fake_quantize_acts:
             l1x_out = self.quantization.fake_quantize_skip_act(l1x_out)

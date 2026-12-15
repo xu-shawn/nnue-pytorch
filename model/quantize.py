@@ -150,6 +150,10 @@ class QuantizationManager:
         act_scale = self.config.hidden_quantized_one
         return _fake_quantize_acts(preact, act_scale)
 
+    def fake_quantize_gated_sum(self, gated):
+        act_scale = self.config.hidden_quantized_one * self.config.weight_scale_l_out
+        return _fake_quantize_acts(gated, act_scale)
+
     def fake_quantize_skip_act(self, preact):
         # currently no separate quantization necessary, but might be necessary in the future if quant schemes change.
         return preact

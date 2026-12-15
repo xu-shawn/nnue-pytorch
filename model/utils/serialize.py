@@ -162,12 +162,12 @@ class NNUEWriter:
             model.layer_stacks.l2.linear,
             model.layer_stacks.output.linear,
         ]
-        for layer in layers:
+        for idx, layer in enumerate(layers):
             layer_hash = 0xCC03DAE4
             layer_hash += layer.out_features // model.num_ls_buckets
             layer_hash ^= prev_hash >> 1
             layer_hash ^= (prev_hash << 31) & 0xFFFFFFFF
-            if layer.out_features // model.num_ls_buckets != 1:
+            if idx < len(layers) - 1:
                 # Clipped ReLU hash
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash

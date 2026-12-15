@@ -17,6 +17,8 @@ class LayerStacksConfig:
     """Activation at L2: 'pair' ([Sqr(x), CReLU(x)] = 2*L2) or 'signed3' ([Sqr(x), CReLU(x), CReLU(-x)] = 3*L2)."""
     ac1_mode: Annotated[str, tyro.conf.arg(name="ac1-mode")] = "pair"
     """Activation at L3: 'pair' ([Sqr(x), CReLU(x)] = 2*L3) or 'signed3' ([Sqr(x), CReLU(x), CReLU(-x)] = 3*L3)."""
+    gated_head: Annotated[bool, tyro.conf.arg(name="gated-head")] = False
+    """16-output gated output head: v_0 + sum_{k=1..7} v_k * CReLU(g_k), where v=out[0:8] and g=out[9:16]."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )
