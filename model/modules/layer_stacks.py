@@ -56,10 +56,12 @@ class LayerStacks(nn.Module):
         self.L3 = config.L3
         self.ac0_mode = config.ac0_mode
         self.ac1_mode = config.ac1_mode
-        assert self.ac0_mode in ("pair", "signed3"), self.ac0_mode
-        assert self.ac1_mode in ("pair", "signed3"), self.ac1_mode
-        self.ac0_mult = 3 if self.ac0_mode == "signed3" else 2
-        self.ac1_mult = 3 if self.ac1_mode == "signed3" else 2
+        valid_modes = ("pair", "signed3", "signed3_crossmul")
+        assert self.ac0_mode in valid_modes, self.ac0_mode
+        assert self.ac1_mode in valid_modes, self.ac1_mode
+        mult_map = {"pair": 2, "signed3": 3, "signed3_crossmul": 4}
+        self.ac0_mult = mult_map[self.ac0_mode]
+        self.ac1_mult = mult_map[self.ac1_mode]
         self.gated_head = config.gated_head
         self.quantization = quantization
 
@@ -98,19 +100,39 @@ class LayerStacks(nn.Module):
         self.register_buffer("stack_fallback", remap.clone())
 
     def _apply_hidden_act(
-        self, x: torch.Tensor, mode: str, fake_quantize_acts: bool
+        self, x: torch.Tensor, mode: str, layer_idx: int, fake_quantize_acts: bool
     ) -> torch.Tensor:
         sqr = torch.pow(x, 2.0)
         if fake_quantize_acts:
             sqr = self.quantization.fake_quantize_ls_act(sqr)
         sqr = sqr * self.quantization.sqr_crelu_correction_factor
         pos = self.quantization.fake_quantize_ls_act(x) if fake_quantize_acts else x
-        if mode == "signed3":
+        if mode in ("signed3", "signed3_crossmul"):
             neg = (
                 self.quantization.fake_quantize_ls_act(-x)
                 if fake_quantize_acts
                 else -x
             )
+            if mode == "signed3_crossmul":
+                # Match Stockfish i32->i16 saturating narrow + saturating negation before mulhi_epi16.
+                scale = (
+                    self.quantization.hidden_quantized_one
+                    * self.quantization.weight_scale_hidden[layer_idx]
+                )
+                x_i16 = torch.clamp(x, -32768.0 / scale, 32767.0 / scale)
+                a = x_i16[:, 0::2]
+                b = x_i16[:, 1::2]
+                neg_a = torch.clamp(-a, max=32767.0 / scale)
+                cross = torch.stack(
+                    [torch.clamp(a * b, min=0.0), torch.clamp(b * neg_a, min=0.0)],
+                    dim=2,
+                ).reshape_as(x)
+                if fake_quantize_acts:
+                    cross = self.quantization.fake_quantize_ls_act(cross)
+                cross = cross * self.quantization.sqr_crelu_correction_factor
+                return self.quantization.clip_ls_act(
+                    torch.cat([sqr, pos, neg, cross], dim=1)
+                )
             return self.quantization.clip_ls_act(torch.cat([sqr, pos, neg], dim=1))
         return self.quantization.clip_ls_act(torch.cat([sqr, pos], dim=1))
 
@@ -125,10 +147,10 @@ class LayerStacks(nn.Module):
 
         # Extract the short-path skip connection before fake quantization
         l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
-        l1x_ = self._apply_hidden_act(l1c_, self.ac0_mode, fake_quantize_acts)
+        l1x_ = self._apply_hidden_act(l1c_, self.ac0_mode, 0, fake_quantize_acts)
 
         l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
-        l2x_ = self._apply_hidden_act(l2c_, self.ac1_mode, fake_quantize_acts)
+        l2x_ = self._apply_hidden_act(l2c_, self.ac1_mode, 1, fake_quantize_acts)
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 
