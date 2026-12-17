@@ -51,6 +51,23 @@ namespace binpack {
         std::int16_t score;
         std::uint16_t ply;
         std::int16_t result;
+        std::uint8_t source_kind = 0; // 0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE
+
+        // Exact Stockfish evaluate.cpp + uci.cpp inverse: uci_cp * ratio == raw_nnue
+        [[nodiscard]] inline double sf_uci_to_raw_nnue_ratio() const
+        {
+            const int p = pos.piecesBB(chess::whitePawn).count() + pos.piecesBB(chess::blackPawn).count();
+            const int n = pos.piecesBB(chess::whiteKnight).count() + pos.piecesBB(chess::blackKnight).count();
+            const int b = pos.piecesBB(chess::whiteBishop).count() + pos.piecesBB(chess::blackBishop).count();
+            const int r = pos.piecesBB(chess::whiteRook).count() + pos.piecesBB(chess::blackRook).count();
+            const int q = pos.piecesBB(chess::whiteQueen).count() + pos.piecesBB(chess::blackQueen).count();
+            const int mat_w = p + 3 * n + 3 * b + 5 * r + 9 * q;
+            const double m = std::clamp(mat_w, 17, 78) / 58.0;
+            const double a = (((-142.72052667 * m + 372.35176398) * m - 340.71073572) * m) + 415.23490212;
+            const double mat_eval = 521.0 * p + 781.0 * n + 825.0 * b + 1276.0 * r + 2538.0 * q;
+            const double mat_scale = 1.0 + mat_eval / 90649.0;
+            return a / (100.0 * mat_scale);
+        }
 
         [[nodiscard]] bool isValid() const
         {
@@ -66,6 +83,16 @@ namespace binpack {
         // The win rate model returns the probability (per mille) of winning given an eval
         // and a game-ply. The model fits rather accurately the LTC fishtest statistics.
         std::tuple<double, double, double> win_rate_model() const {
+           if (source_kind == 2 || source_kind == 4) {
+               // Stockfish UCI normalized centipawns: 100 cp = 50% win rate, b/a ~ 0.215.
+               double uci_cp = (source_kind == 2) ? double(score) : (double(score) / std::max(sf_uci_to_raw_nnue_ratio(), 1e-6));
+               double x = std::clamp(uci_cp, -2000.0, 2000.0);
+               double b = 21.5 * 1.5;
+               double w = 1.0 / (1.0 + std::exp((100.0 - x) / b));
+               double l = 1.0 / (1.0 + std::exp((100.0 + x) / b));
+               double d = 1.0 - w - l;
+               return std::make_tuple(w, l, d);
+           }
 
            // The model captures only up to 240 plies, so limit input (and rescale)
            double m = std::min(240, int(ply)) / 64.0;

@@ -83,6 +83,54 @@ struct K32H3 {
     }
 };
 
+struct K32H5O {
+    static constexpr std::string_view NAME = "K32H5O";
+
+    static constexpr int NUM_SQ              = 64;
+    static constexpr int NUM_PT              = 12;
+    static constexpr int NUM_PLANES          = NUM_SQ * NUM_PT;
+    static constexpr int NUM_KING_BUCKETS    = NUM_SQ / 2;
+    static constexpr int NUM_STATES          = 5;
+    static constexpr int NUM_BUCKETS         = NUM_KING_BUCKETS * NUM_STATES;
+    static constexpr int INPUTS              = NUM_PLANES * NUM_BUCKETS;
+    static constexpr int MAX_ACTIVE_FEATURES = 32;
+
+    static int block_idx(const Position& pos, Color color) {
+        bool has_rq = false;
+        for (Color c : {Color::White, Color::Black})
+            if (pos.piecesBB(Piece(PieceType::Rook, c)).any()
+                || pos.piecesBB(Piece(PieceType::Queen, c)).any())
+                has_rq = true;
+        if (!has_rq)
+            return 0;
+        if (!pos.piecesBB(Piece(PieceType::Queen, !color)).any())
+        {
+            const int wk = static_cast<int>(pos.kingSquare(Color::White));
+            const int bk = static_cast<int>(pos.kingSquare(Color::Black));
+            return 1 + (((wk ^ bk) & 4) != 0 ? 1 : 0);
+        }
+        return 3 + (pos.piecesBB(Piece(PieceType::Rook, !color)).count() >= 2 ? 1 : 0);
+    }
+
+    static std::pair<int, int>
+    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
+        auto&      pos    = e.pos;
+        const auto ksq    = pos.kingSquare(color);
+        const int  kb     = K32H3::KingBuckets[static_cast<int>(orient_flip_2(color, ksq, ksq))];
+        const int  bucket = block_idx(pos, color) * NUM_KING_BUCKETS + kb;
+
+        int j = 0;
+        for (Square sq : pos.piecesBB())
+        {
+            const Piece p     = pos.pieceAt(sq);
+            const int   p_idx = static_cast<int>(p.type()) * 2 + (p.color() != color);
+            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + p_idx * NUM_SQ
+                          + bucket * NUM_PLANES;
+        }
+        return {j, INPUTS};
+    }
+};
+
 // Pawn attackers no longer target pawns; those relationships are represented by PP_3Wide.
 constexpr int numvalidtargets[6] = {4, 10, 8, 8, 10, 0};
 
@@ -425,6 +473,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
+    if (name == "K32H5O")
+        return std::make_unique<SimpleExtractor<K32H5O>>();
     return nullptr;
 }
 
@@ -643,8 +693,15 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
-    score[i]    = e.score;
+    // Encode source_kind in tens digit (0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE).
+    const float base_outcome = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    outcome[i]               = base_outcome + 10.0f * static_cast<float>(e.source_kind);
+    static const bool ltc_legacy_cp = (std::getenv("HG2_LTC_LEGACY_CP") != nullptr);
+    if (e.source_kind == 2 && !ltc_legacy_cp && std::abs(e.score) < 20000) {
+        score[i] = static_cast<float>(static_cast<double>(e.score) * e.sf_uci_to_raw_nnue_ratio());
+    } else {
+        score[i] = static_cast<float>(e.score);
+    }
 }
 
 void SparseBatch::unpack_into_padding(int* dense) const {
@@ -1079,7 +1136,8 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
         }
 
-        if (config.decided_score > 0 && std::abs(e.score) >= config.decided_score
+        const int decided_thresh = (e.source_kind == 2) ? 165 : ((e.source_kind == 4) ? 800 : config.decided_score);
+        if (config.decided_score > 0 && std::abs(e.score) >= decided_thresh
             && prng() < decided_skip_threshold)
             return true;
 

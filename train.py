@@ -288,6 +288,11 @@ def main():
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
+        nnue.max_steps = (
+            max_epoch * args.num_batches_per_epoch
+            if max_epoch is not None and args.num_batches_per_epoch is not None
+            else 0
+        )
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 

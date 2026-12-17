@@ -240,3 +240,14 @@ class K32H3(InputFeature):
 
         self.weight.data.copy_(expanded)
         self.zero_virtual_weights()
+
+
+class K32H5O(K32H3):
+    HASH = 0xAB005CEF ^ 5
+    FEATURE_NAME = "K32H5O^"
+    INPUT_FEATURE_NAME = "K32H5O"
+    NUM_STATES = 5
+    NUM_BUCKETS = K32H3.NUM_KING_BUCKETS * NUM_STATES  # 160
+    NUM_INPUTS = K32H3.NUM_PLANES * NUM_BUCKETS        # 122,880
+    NUM_REAL_FEATURES = 704 * NUM_BUCKETS              # 112,640
+

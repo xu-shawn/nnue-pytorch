@@ -328,6 +328,31 @@ class SimpleTrainer:
         self._call_callbacks("on_train_epoch_start", self)
 
         for batch_idx, batch in enumerate(train_loader):
+            if self.global_step == 0:
+                print("[step0] fetched first batch from loader", flush=True)
+                self._anchor_wd = float(getattr(self.model.config, "anchor_wd", 0.0))
+                self._anchor_scope = str(getattr(self.model.config, "anchor_scope", "full"))
+                self._anchor_groups = []
+                if self._anchor_wd > 0.0:
+                    unw = _unwrap_module(self.model)
+                    want_ids = set()
+                    for nm, p in unw.model.named_parameters():
+                        if not p.requires_grad or "bias" in nm:
+                            continue
+                        if self._anchor_scope == "full" or ("virtual" in nm or "layer_stacks" in nm):
+                            want_ids.add(id(p))
+                    n_tensors = 0
+                    n_params = 0
+                    for g_idx, grp in enumerate(self.optimizer.param_groups):
+                        pairs = []
+                        for p in grp["params"]:
+                            if id(p) in want_ids:
+                                pairs.append((p, p.detach().clone()))
+                                n_tensors += 1
+                                n_params += p.numel()
+                        if pairs:
+                            self._anchor_groups.append((g_idx, pairs))
+                    print(f"[step0] L2-SP anchor active (scope={self._anchor_scope}): {n_tensors} tensors ({n_params:,} params), anchor_wd={self._anchor_wd}", flush=True)
             batch = self._move_batch_to_device(batch)
 
             if hasattr(self.model, "on_train_batch_start"):
@@ -346,6 +371,14 @@ class SimpleTrainer:
                 )
 
             self.optimizer.step()
+
+            if getattr(self, "_anchor_groups", None):
+                with torch.no_grad():
+                    for g_idx, pairs in self._anchor_groups:
+                        alpha = self.optimizer.param_groups[g_idx]["lr"] * self._anchor_wd
+                        if alpha > 0.0:
+                            for p, w0 in pairs:
+                                p.add_(w0 - p, alpha=alpha)
 
             # Step OneCycleLR-style schedulers every optimizer step.
             for sch in self._schedulers:

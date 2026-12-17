@@ -122,6 +122,7 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_blk_max: bool = False,
     ):
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
@@ -133,8 +134,13 @@ class NNUEModel(nn.Module):
             fake_quantize_acts,
             fake_quantize_weights,
         )
+        blk_max_mean = None
+        if return_blk_max:
+            blk = l0_.view(l0_.shape[0], -1, 4)
+            blk_max_mean = blk.amax(dim=-1).mean()
         x = self.layer_stacks(
             l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
         )
-
+        if return_blk_max:
+            return x, blk_max_mean
         return x

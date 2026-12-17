@@ -332,14 +332,15 @@ class _MergeFactorsFakeQuant(torch.autograd.Function):
             grads[p_idx] = g
             for k in range(nf):
                 g_rows = ctx.shapes[p_idx + 1 + k][0]
-                # Fast exact reductions for K32H3 regular strides (3 x 32 x 768)
-                if nr == 3 * 32 * 768 and g_rows == 768:
-                    grads[p_idx + 1 + k] = g.view(3, 32, 768, cols).sum(dim=(0, 1))
-                elif nr == 3 * 32 * 768 and g_rows == 32 * 768:
-                    grads[p_idx + 1 + k] = g.view(3, 32 * 768, cols).sum(dim=0)
-                elif nr == 3 * 32 * 768 and g_rows == 3 * 768:
+                # Fast exact reductions for K32H* regular strides (N_STATES x 32 x 768)
+                n_st = nr // (32 * 768) if (nr % (32 * 768) == 0 and nr >= 3 * 32 * 768) else 0
+                if n_st > 0 and g_rows == 768:
+                    grads[p_idx + 1 + k] = g.view(n_st, 32, 768, cols).sum(dim=(0, 1))
+                elif n_st > 0 and g_rows == 32 * 768:
+                    grads[p_idx + 1 + k] = g.view(n_st, 32 * 768, cols).sum(dim=0)
+                elif n_st > 0 and g_rows == n_st * 768:
                     grads[p_idx + 1 + k] = (
-                        g.view(3, 32, 768, cols).sum(dim=1).reshape(3 * 768, cols)
+                        g.view(n_st, 32, 768, cols).sum(dim=1).reshape(n_st * 768, cols)
                     )
                 else:
                     vr, vg = _valid_pairs(ctx.maps[m_idx + k])
