@@ -696,7 +696,10 @@ void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     // Encode source_kind in tens digit (0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE).
     const float base_outcome = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
     outcome[i]               = base_outcome + 10.0f * static_cast<float>(e.source_kind);
-    static const bool ltc_legacy_cp = (std::getenv("HG2_LTC_LEGACY_CP") != nullptr);
+    // The C4 run set HG2_LTC_LEGACY_CP=1 (LTC scores stay UCI centipawns). That is the
+    // default here, so a recipe needs no environment variable; HG2_LTC_MATINV_CP=1
+    // selects the material-inverted conversion instead.
+    static const bool ltc_legacy_cp = (std::getenv("HG2_LTC_MATINV_CP") == nullptr);
     if (e.source_kind == 2 && !ltc_legacy_cp && std::abs(e.score) < 20000) {
         score[i] = static_cast<float>(static_cast<double>(e.score) * e.sf_uci_to_raw_nnue_ratio());
     } else {
