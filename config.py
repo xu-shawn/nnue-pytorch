@@ -79,6 +79,9 @@ class TrainingConfig:
     resume_from_model: str | None = None
     """Initializes training using the weights from the given .pt model."""
 
+    resume_from_nnue: str | None = None
+    """Initializes training using the weights from a local .nnue file or http(s) URL."""
+
     resume_from_checkpoint: str | None = None
     """Initializes training using a given .ckpt model."""
 
