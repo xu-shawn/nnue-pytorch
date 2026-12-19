@@ -44,3 +44,10 @@ Share of positions by band, in %, and accepted game positions per position read 
 So `--tree-sample-accept` 0.083 and 0.101 keep the recipe's share of search-tree samples. The delivered distribution
 does not depend on `--random-fen-skipping` (under 1% total variation between 3, 1 and 0); with `uniform.txt` and
 `--random-fen-skipping=1` the accepted share is 1.44 of the recipe's and the matching `--tree-sample-accept` is 0.173.
+
+`uniform_per_piece_count_bt6_finetune.txt` is the per-piece-count table for the BT6 fine-tune stage: bands of equal width
+in that stage's expected score (edges 88, 177, 269, 367, 473, 592, 734, 919, 1212 for
+`--out-offset 289.1258344152218 --out-scaling 379.98724077106635`) and the piece-count shares that stage delivers. By
+band the stage's recipe delivers 41.9 / 11.8 / 7.6 / 6.7 / 6.8 / 5.9 / 4.3 / 3.5 / 1.8 / 9.6 % and the table
+11.4 / 10.0 / 10.0 / 10.0 / 9.9 / 9.8 / 9.5 / 9.1 / 8.9 / 11.4 %, at 0.85 of the accepted share, so
+`--tree-sample-accept` 0.102 keeps the share of search-tree samples.
