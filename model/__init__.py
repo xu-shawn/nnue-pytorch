@@ -26,6 +26,11 @@ from .utils import (
     NNUEWriter,
     load_model,
 )
+from .utils.factor_layout import (
+    convert_ft_layout,
+    model_ft_hier_factors,
+    use_checkpoint_ft_layout,
+)
 
 __all__ = [
     "NNUE",
@@ -48,8 +53,11 @@ __all__ = [
     "ScheduleFreeConfig",
     "ScheduleFreeWrapper",
     "add_feature_args",
+    "convert_ft_layout",
     "get_available_features",
     "get_feature_cls",
     "load_model",
+    "model_ft_hier_factors",
+    "use_checkpoint_ft_layout",
     "use_checkpoint_stack_table",
 ]

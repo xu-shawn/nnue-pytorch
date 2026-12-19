@@ -293,6 +293,19 @@ def main():
             if max_epoch is not None and args.num_batches_per_epoch is not None
             else 0
         )
+        # The resumed module keeps its own FT factorizer layout. If it differs
+        # from --ft-hier-factors, rebuild it in the requested layout (same
+        # exported weights) so that this run trains and checkpoints that layout.
+        want_hier = args.nnue_config.model_config.ft_hier_factors
+        if M.model_ft_hier_factors(nnue.model) != want_hier:
+            stats = M.convert_ft_layout(nnue, args.nnue_config)
+            if is_master_process():
+                print(
+                    f"Converted {args.resume_from_model} to ft_hier_factors={want_hier}: "
+                    f"exported weights changed by at most {stats['export_max_err']:.3g}, "
+                    f"dropped {len(stats['dropped'])} and added {len(stats['added'])} FT factor tables, "
+                    f"virtual / factorized tensors de-coalesced"
+                )
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 

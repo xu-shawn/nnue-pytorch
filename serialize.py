@@ -133,6 +133,7 @@ def main():
             args.source, map_location=torch.device("cpu"), weights_only=False
         )
         M.use_checkpoint_stack_table(nnue_config, checkpoint)
+        M.use_checkpoint_ft_layout(nnue_config, checkpoint)
         nnue = M.NNUE(config=nnue_config)
         nnue.load_state_dict(checkpoint["state_dict"])
         nnue.eval()
