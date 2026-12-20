@@ -535,6 +535,11 @@ static int many_officers(const Position& pos) {
     return std::max(officers(Color::White), officers(Color::Black)) >= 2;
 }
 
+// 1 if any rook is on the board
+static int has_rooks(const Position& pos) {
+    return (pos.piecesBB(whiteRook) | pos.piecesBB(blackRook)).any();
+}
+
 int LayerStackKeys::index(const Position& pos) const {
     int index = 0;
     for (const auto& key : keys)
@@ -559,6 +564,8 @@ std::optional<LayerStackKeys> get_layer_stack_keys(std::string_view names) {
             result.keys.push_back({3, pawn_halves});
         else if (name == "manyoffi")
             result.keys.push_back({2, many_officers});
+        else if (name == "rooks")
+            result.keys.push_back({2, has_rooks});
         else
         {
             std::cerr << "Unknown layer-stack key: " << name << std::endl;
