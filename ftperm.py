@@ -330,6 +330,128 @@ def make_swaps_2(actmat: torch.Tensor) -> SwapResult:
     return SwapResult(swaps, total_improvement)
 
 
+_MAX_BLOCK_CYCLES_SRC = r"""
+extern "C" __global__ void max_block_cycles_4(
+    const float* __restrict__ sc,
+    const float* __restrict__ sc_t,
+    float* __restrict__ out,
+    int n_neurons,
+    int n_blocks) {
+    int b1 = blockIdx.x;
+    int b2 = blockIdx.y;
+    long long out_base = ((long long)b1 * n_blocks + b2) * n_blocks;
+    if (b1 == b2) {
+        for (int b3 = threadIdx.x; b3 < n_blocks; b3 += blockDim.x) {
+            out[out_base + b3] = 0.0f;
+        }
+        return;
+    }
+    int i0 = b1 * 4;
+    int j0 = b2 * 4;
+    float a[4][4];
+    #pragma unroll
+    for (int i1 = 0; i1 < 4; ++i1) {
+        float4 row = *reinterpret_cast<const float4*>(sc + (long long)(i0 + i1) * n_neurons + j0);
+        a[i1][0] = row.x; a[i1][1] = row.y; a[i1][2] = row.z; a[i1][3] = row.w;
+    }
+    for (int b3 = threadIdx.x; b3 < n_blocks; b3 += blockDim.x) {
+        if (b3 == b1 || b3 == b2) {
+            out[out_base + b3] = 0.0f;
+            continue;
+        }
+        int k0 = b3 * 4;
+        float4 brow[4];
+        float4 crow[4];
+        #pragma unroll
+        for (int j1 = 0; j1 < 4; ++j1) {
+            brow[j1] = *reinterpret_cast<const float4*>(sc + (long long)(j0 + j1) * n_neurons + k0);
+        }
+        #pragma unroll
+        for (int i1 = 0; i1 < 4; ++i1) {
+            crow[i1] = *reinterpret_cast<const float4*>(sc_t + (long long)(i0 + i1) * n_neurons + k0);
+        }
+        float best = -3.402823466e38f;
+        #pragma unroll
+        for (int i1 = 0; i1 < 4; ++i1) {
+            float c0 = crow[i1].x, c1 = crow[i1].y, c2 = crow[i1].z, c3 = crow[i1].w;
+            #pragma unroll
+            for (int j1 = 0; j1 < 4; ++j1) {
+                float aij = a[i1][j1];
+                float4 b = brow[j1];
+                best = fmaxf(best, aij + b.x + c0);
+                best = fmaxf(best, aij + b.y + c1);
+                best = fmaxf(best, aij + b.z + c2);
+                best = fmaxf(best, aij + b.w + c3);
+            }
+        }
+        out[out_base + b3] = best;
+    }
+}
+"""
+
+
+def _compute_block_cycle_max(sc: torch.Tensor) -> torch.Tensor:
+    """Compute max_{i in b1, j in b2, k in b3} (sc[i, j] + sc[j, k] + sc[k, i])
+    without materializing the O(n_neurons^3) tensor."""
+    n_neurons = sc.shape[0]
+    n_blocks = n_neurons // ZERO_BLOCK_SIZE
+    sc = sc.contiguous()
+    max_values = torch.empty(
+        (n_blocks, n_blocks, n_blocks), dtype=sc.dtype, device=sc.device
+    )
+
+    if (
+        sc.is_cuda
+        and ZERO_BLOCK_SIZE == 4
+        and sc.dtype == torch.float32
+        and sc.data_ptr() % 16 == 0
+    ):
+        from model.cupy_utils import HAS_CUPY, compile_kernel, cupy_stream
+
+        if HAS_CUPY:
+            sc_t = sc.T.contiguous()
+            kernel = compile_kernel(
+                ("ftperm_max_block_cycles_4",),
+                _MAX_BLOCK_CYCLES_SRC,
+                "max_block_cycles_4",
+            )
+            threads = min(256, max(32, ((n_blocks + 31) // 32) * 32))
+            with cupy_stream(sc.device):
+                kernel(
+                    (n_blocks, n_blocks),
+                    (threads,),
+                    (
+                        sc.data_ptr(),
+                        sc_t.data_ptr(),
+                        max_values.data_ptr(),
+                        np.int32(n_neurons),
+                        np.int32(n_blocks),
+                    ),
+                )
+            return max_values
+
+    # Memory-safe chunked fallback (CPU/MPS or non-4 block size)
+    sc_t = sc.T.contiguous()
+    for b1 in range(n_blocks):
+        i0 = b1 * ZERO_BLOCK_SIZE
+        i1 = i0 + ZERO_BLOCK_SIZE
+        slab = (
+            sc[i0:i1, :, None]
+            + sc[None, :, :]
+            + sc_t[i0:i1, None, :]
+        )
+        slab = slab.reshape(
+            ZERO_BLOCK_SIZE, n_blocks, ZERO_BLOCK_SIZE, n_blocks, ZERO_BLOCK_SIZE
+        )
+        max_values[b1] = slab.amax(dim=(0, 2, 4))
+
+    for block in range(n_blocks):
+        max_values[block, block, :] = 0
+        max_values[block, :, block] = 0
+        max_values[:, block, block] = 0
+    return max_values
+
+
 def make_swaps_3(actmat: torch.Tensor) -> SwapResult:
     """
     Returns a series of independent left-rotates operations that collectively improve the objective function.
@@ -343,39 +465,19 @@ def make_swaps_3(actmat: torch.Tensor) -> SwapResult:
     n_samples = actmat.shape[0]
     n_blocks = n_neurons // ZERO_BLOCK_SIZE
 
-    score_changes = get_score_change(actmat)
+    sc = get_score_change(actmat)
 
-    # For each neuron i, j, k we sum score_change[i, j] + score_change[j, k] + score_change[k, i]
-    # This is the cumulative impact of the right-rotation.
-    score_changes = (
-        score_changes[:, :, None]
-        + score_changes[None, :, :]
-        + (score_changes.T)[:, None, :]
-    )
+    # Compute the block-level maximum cycle gains directly without materializing
+    # the (n_neurons, n_neurons, n_neurons) tensor (256 GiB at L1=8192).
+    max_values = _compute_block_cycle_max(sc)
 
-    compressed_shape = (n_blocks, ZERO_BLOCK_SIZE) * 3
     cycles = []
     total_score_change = 0
-
-    # We don't want to have to go through an enormous array so compress it to represent blocks rather than neurons
-    max_values = torch.amax(
-        torch.reshape(score_changes, compressed_shape), dim=5, keepdim=False
-    )
-    max_values = torch.amax(max_values, dim=3, keepdim=False)
-    max_values = torch.amax(max_values, dim=1, keepdim=False)
-
-    # Kill rotates that would only affect less than 3 different blocks.
-    # We must do this, because the rest of the algorithm relies on it for correctness.
-    # It would also be pointless as such cases degenerate to the ones handled by make_swaps_2.
-    for block in range(n_blocks):
-        max_values[block, block, :] = 0
-        max_values[block, :, block] = 0
-        max_values[:, block, block] = 0
 
     while True:
         best_blocks = torch.argmax(max_values).item()
         improvement_blocks = max_values.flatten()[best_blocks].item()
-        if improvement_blocks == 0:
+        if improvement_blocks <= 0:
             break
 
         total_score_change += improvement_blocks
@@ -386,9 +488,11 @@ def make_swaps_3(actmat: torch.Tensor) -> SwapResult:
 
         # Now we need to find the best set of neurons for this rotation in the found blocks
         # (we already know there is a gain available)
-        local_score_changes = score_changes[
-            i : i + ZERO_BLOCK_SIZE, j : j + ZERO_BLOCK_SIZE, k : k + ZERO_BLOCK_SIZE
-        ].contiguous()
+        local_score_changes = (
+            sc[i : i + ZERO_BLOCK_SIZE, j : j + ZERO_BLOCK_SIZE, None]
+            + sc[None, j : j + ZERO_BLOCK_SIZE, k : k + ZERO_BLOCK_SIZE]
+            + sc[k : k + ZERO_BLOCK_SIZE, i : i + ZERO_BLOCK_SIZE].T[:, None, :]
+        ).contiguous()
         best_neurons = torch.argmax(local_score_changes).item()
         improvement_neurons = local_score_changes.flatten()[best_neurons].item()
         assert improvement_blocks == improvement_neurons

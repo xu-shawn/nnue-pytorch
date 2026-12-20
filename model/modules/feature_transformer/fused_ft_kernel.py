@@ -23,6 +23,7 @@ _fused_double_ft_forward_kernel_cache = {}
 def make_fused_double_ft_forward_kernel(max_active_indices: int, l1_size: int):
     l1_half = l1_size // 2
     target = _FORWARD_THREADS
+    column_tiles = 1
     if torch.version.hip is None:
         capability = torch.cuda.get_device_capability()
         if capability == (9, 0) and l1_size % 128 == 0:
@@ -31,10 +32,20 @@ def make_fused_double_ft_forward_kernel(max_active_indices: int, l1_size: int):
             # One column pair per thread improves the measured Ada net's
             # gather throughput without changing feature accumulation order.
             target = 512
-    num_threads = _num_threads(l1_half, target)
-    output_thread_slice_size = l1_half // num_threads
 
-    key = (max_active_indices, l1_size, num_threads)
+        # For wide layers (e.g. L1=8192, l1_half=4096), splitting l1_half across
+        # blockIdx.y keeps per-thread register usage minimal (1 column pair per
+        # thread) and makes all SMs sweep one narrow column slice at a time so
+        # hot feature rows stay resident in L2 cache. Accumulation order per
+        # column is unchanged.
+        if l1_half > target * 2 and l1_half % target == 0:
+            column_tiles = l1_half // target
+
+    tile_half = l1_half // column_tiles
+    num_threads = _num_threads(tile_half, target)
+    output_thread_slice_size = tile_half // num_threads
+
+    key = (max_active_indices, l1_size, num_threads, column_tiles)
     if key not in _fused_double_ft_forward_kernel_cache:
         kernel = cp.RawKernel(
             r"""
@@ -56,15 +67,16 @@ void fused_double_ft_forward(
     const int32_t        output_size
 ) {
     const uint32_t block_idx = blockIdx.x;
+    const uint32_t col_tile = blockIdx.y;
     const uint32_t tid = threadIdx.x;
 
     const float us_val = __ldg(&us[block_idx]);
     const float them_val = __ldg(&them[block_idx]);
 
-    const int32_t* const w_idx_row = white_indices + block_idx * """
+    const int32_t* const w_idx_row = white_indices + (size_t)block_idx * """
             + str(max_active_indices)
             + r""";
-    const int32_t* const b_idx_row = black_indices + block_idx * """
+    const int32_t* const b_idx_row = black_indices + (size_t)block_idx * """
             + str(max_active_indices)
             + r""";
 
@@ -74,9 +86,13 @@ void fused_double_ft_forward(
     const int32_t l1_half = """
             + str(l1_half)
             + r""";
+    const int32_t tile_half = """
+            + str(tile_half)
+            + r""";
     const int32_t n_threads = """
             + str(num_threads)
             + r""";
+    const uint32_t col_base = col_tile * tile_half;
 
     float w0["""
             + str(output_thread_slice_size)
@@ -95,7 +111,7 @@ void fused_double_ft_forward(
     for (uint32_t s = 0; s < """
             + str(output_thread_slice_size)
             + r"""; ++s) {
-        uint32_t i = s * n_threads + tid;
+        uint32_t i = col_base + s * n_threads + tid;
         w0[s] = __ldg(&bias[i]);
         w1[s] = __ldg(&bias[i + l1_half]);
         b0[s] = __ldg(&bias[i]);
@@ -113,7 +129,7 @@ void fused_double_ft_forward(
         for (uint32_t s = 0; s < """
             + str(output_thread_slice_size)
             + r"""; ++s) {
-            uint32_t i = s * n_threads + tid;
+            uint32_t i = col_base + s * n_threads + tid;
             if (wi >= 0) {
                 w0[s] += __ldg(&weight[(size_t)(unsigned)wi * l1_size + i]);
                 w1[s] += __ldg(&weight[(size_t)(unsigned)wi * l1_size + i + l1_half]);
@@ -125,11 +141,14 @@ void fused_double_ft_forward(
         }
     }
 
+    const size_t l0_base = (size_t)block_idx * l1_size;
+    const size_t clamp_base = (size_t)block_idx * 4 * l1_half;
+
     #pragma unroll
     for (uint32_t s = 0; s < """
             + str(output_thread_slice_size)
             + r"""; ++s) {
-        uint32_t i = s * n_threads + tid;
+        uint32_t i = col_base + s * n_threads + tid;
 
         float l0_w0 = us_val * w0[s] + them_val * b0[s];
         float l0_w1 = us_val * w1[s] + them_val * b1[s];
@@ -141,10 +160,9 @@ void fused_double_ft_forward(
         if (l0_b0 < 0.0f) l0_b0 = 0.0f; else if (l0_b0 > max_ft_act) l0_b0 = max_ft_act;
         if (l0_b1 < 0.0f) l0_b1 = 0.0f; else if (l0_b1 > max_ft_act) l0_b1 = max_ft_act;
 
-        l0_out[block_idx * l1_size + i] = l0_w0 * l0_w1;
-        l0_out[block_idx * l1_size + l1_half + i] = l0_b0 * l0_b1;
+        l0_out[l0_base + i] = l0_w0 * l0_w1;
+        l0_out[l0_base + l1_half + i] = l0_b0 * l0_b1;
 
-        const uint32_t clamp_base = block_idx * 4 * l1_half;
         clamped_out[clamp_base + 0 * l1_half + i] = l0_w0;
         clamped_out[clamp_base + 1 * l1_half + i] = l0_w1;
         clamped_out[clamp_base + 2 * l1_half + i] = l0_b0;
@@ -156,9 +174,25 @@ void fused_double_ft_forward(
             "fused_double_ft_forward",
         )
         kernel.compile()
-        _fused_double_ft_forward_kernel_cache[key] = _kernel_with_threads(
-            kernel, (num_threads,)
-        )
+        if column_tiles == 1:
+            _fused_double_ft_forward_kernel_cache[key] = _kernel_with_threads(
+                kernel, (num_threads,)
+            )
+        else:
+
+            @torch.compiler.disable
+            def launch(grid, args, _k=kernel, _ct=column_tiles, _nt=num_threads):
+                stream = cp.cuda.ExternalStream(
+                    torch.cuda.current_stream().cuda_stream
+                )
+                _k(
+                    grid=(grid[0], _ct),
+                    block=(_nt,),
+                    args=args,
+                    stream=stream,
+                )
+
+            _fused_double_ft_forward_kernel_cache[key] = launch
     return _fused_double_ft_forward_kernel_cache[key]
 
 
@@ -241,14 +275,15 @@ void fused_double_ft_backward(
         const float us_val = __ldg(&us[block_idx]);
         const float them_val = __ldg(&them[block_idx]);
 
-        const int32_t* const w_idx_row = white_indices + block_idx * """
+        const int32_t* const w_idx_row = white_indices + (size_t)block_idx * """
             + str(max_active_indices)
             + r""";
-        const int32_t* const b_idx_row = black_indices + block_idx * """
+        const int32_t* const b_idx_row = black_indices + (size_t)block_idx * """
             + str(max_active_indices)
             + r""";
 
-        const uint32_t clamp_base = block_idx * 4 * l1_half;
+        const size_t clamp_base = (size_t)block_idx * 4 * l1_half;
+        const size_t l0_base = (size_t)block_idx * l1_size;
 
         for (int col = tid; col < l1_half; col += n_threads) {
             float clamped_w0 = __ldg(&clamped_out[clamp_base + 0 * l1_half + col]);
@@ -256,8 +291,8 @@ void fused_double_ft_backward(
             float clamped_b0 = __ldg(&clamped_out[clamp_base + 2 * l1_half + col]);
             float clamped_b1 = __ldg(&clamped_out[clamp_base + 3 * l1_half + col]);
 
-            float gl0_i   = __ldg(&grad_l0[block_idx * l1_size + col]);
-            float gl0_i_h = __ldg(&grad_l0[block_idx * l1_size + l1_half + col]);
+            float gl0_i   = __ldg(&grad_l0[l0_base + col]);
+            float gl0_i_h = __ldg(&grad_l0[l0_base + l1_half + col]);
 
             float dw0 = (clamped_w0 == 0.0f || clamped_w0 == max_ft_act) ? 0.0f : gl0_i   * clamped_w1;
             float dw1 = (clamped_w1 == 0.0f || clamped_w1 == max_ft_act) ? 0.0f : gl0_i   * clamped_w0;
@@ -274,8 +309,8 @@ void fused_double_ft_backward(
             + r"""; ++k) {
                 int w_idx = w_idx_row[k];
                 if (w_idx == -1) break;
-                atomicAdd(&grad_weight[w_idx * output_size + col], g_w0);
-                atomicAdd(&grad_weight[w_idx * output_size + col + l1_half], g_w1);
+                atomicAdd(&grad_weight[(size_t)(unsigned)w_idx * output_size + col], g_w0);
+                atomicAdd(&grad_weight[(size_t)(unsigned)w_idx * output_size + col + l1_half], g_w1);
             }
 
             for(int k=0; k<"""
@@ -283,8 +318,8 @@ void fused_double_ft_backward(
             + r"""; ++k) {
                 int b_idx = b_idx_row[k];
                 if (b_idx == -1) break;
-                atomicAdd(&grad_weight[b_idx * output_size + col], g_b0);
-                atomicAdd(&grad_weight[b_idx * output_size + col + l1_half], g_b1);
+                atomicAdd(&grad_weight[(size_t)(unsigned)b_idx * output_size + col], g_b0);
+                atomicAdd(&grad_weight[(size_t)(unsigned)b_idx * output_size + col + l1_half], g_b1);
             }
 
             shared_grad_bias[col]           += g_w0 + g_b0;

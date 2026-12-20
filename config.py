@@ -73,6 +73,9 @@ class TrainingConfig:
     process_group_backend: Literal["nccl", "gloo", "mpi"] | None = None
     """Process group backend for DDP. None picks nccl for CUDA, gloo for CPU."""
 
+    ddp_bf16_comm: bool = False
+    """Use BF16 gradient compression hook for CUDA DDP AllReduce (halves gradient communication bandwidth)."""
+
     seed: int = 42
     """Torch seed to use."""
 

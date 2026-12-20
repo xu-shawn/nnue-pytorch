@@ -90,7 +90,12 @@ class LayerStacks(nn.Module):
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
     ):
-        l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
+        l1c_ = self.l1(
+            x,
+            ls_indices,
+            fake_quantize_weights,
+            allow_tf32=fake_quantize_acts and fake_quantize_weights,
+        )
 
         # Extract the short-path skip connection before fake quantization
         l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
@@ -108,7 +113,12 @@ class LayerStacks(nn.Module):
         l1x_ = torch.cat([l1_sqr, l1x_], dim=1)
         l1x_ = self.quantization.clip_ls_act(l1x_)
 
-        l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
+        l2c_ = self.l2(
+            l1x_,
+            ls_indices,
+            fake_quantize_weights,
+            allow_tf32=fake_quantize_acts and fake_quantize_weights,
+        )
         l2x_ = l2c_
 
         l2_sqr = torch.pow(l2x_, 2.0)
@@ -125,7 +135,12 @@ class LayerStacks(nn.Module):
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 
-        l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights)
+        l3c_ = self.output(
+            l3_input,
+            ls_indices,
+            fake_quantize_weights,
+            allow_tf32=fake_quantize_acts and fake_quantize_weights,
+        )
 
         if fake_quantize_acts:
             l1x_out = self.quantization.fake_quantize_skip_act(l1x_out)

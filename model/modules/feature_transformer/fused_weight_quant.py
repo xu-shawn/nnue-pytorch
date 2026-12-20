@@ -91,11 +91,67 @@ extern "C" __global__ void merge_quant_factors(
         }
     }
 }
+
+extern "C" __global__ void reduce_factors_csr(
+    float4* __restrict__ out,
+    const float4* __restrict__ grad,
+    const int* __restrict__ csr_offsets,
+    const int* __restrict__ csr_rows,
+    int g_rows, int cols4) {
+    const long long total = (long long)g_rows * cols4;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (long long)blockDim.x * gridDim.x) {
+        int g = (int)(idx / cols4);
+        int c = (int)(idx - (long long)g * cols4);
+        int start = csr_offsets[g];
+        int end = csr_offsets[g + 1];
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int p = start; p < end; ++p) {
+            int r = csr_rows[p];
+            float4 v = grad[(long long)r * cols4 + c];
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        out[idx] = acc;
+    }
+}
+
+extern "C" __global__ void clip_stacked_weight(
+    float4* __restrict__ p,
+    const float4* __restrict__ v,
+    const float4* __restrict__ g0, const long long* __restrict__ m0,
+    const float4* __restrict__ g1, const long long* __restrict__ m1,
+    const float4* __restrict__ g2, const long long* __restrict__ m2,
+    const float4* __restrict__ g3, const long long* __restrict__ m3,
+    int count, int out_f, int cols4,
+    float min_w, float max_w) {
+    const long long per_stack = (long long)out_f * cols4;
+    const long long total = (long long)count * per_stack;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (long long)blockDim.x * gridDim.x) {
+        int stack = (int)(idx / per_stack);
+        long long rem = idx - (long long)stack * per_stack;
+        float4 off = v != nullptr ? v[rem] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (g0 != nullptr) { float4 a = g0[m0[stack] * per_stack + rem]; off.x += a.x; off.y += a.y; off.z += a.z; off.w += a.w; }
+        if (g1 != nullptr) { float4 a = g1[m1[stack] * per_stack + rem]; off.x += a.x; off.y += a.y; off.z += a.z; off.w += a.w; }
+        if (g2 != nullptr) { float4 a = g2[m2[stack] * per_stack + rem]; off.x += a.x; off.y += a.y; off.z += a.z; off.w += a.w; }
+        if (g3 != nullptr) { float4 a = g3[m3[stack] * per_stack + rem]; off.x += a.x; off.y += a.y; off.z += a.z; off.w += a.w; }
+        float4 x = p[idx];
+        float e0 = x.x + off.x, e1 = x.y + off.y, e2 = x.z + off.z, e3 = x.w + off.w;
+        bool dirty = false;
+        if (e0 < min_w) { x.x = min_w - off.x; dirty = true; } else if (e0 > max_w) { x.x = max_w - off.x; dirty = true; }
+        if (e1 < min_w) { x.y = min_w - off.y; dirty = true; } else if (e1 > max_w) { x.y = max_w - off.y; dirty = true; }
+        if (e2 < min_w) { x.z = min_w - off.z; dirty = true; } else if (e2 > max_w) { x.z = max_w - off.z; dirty = true; }
+        if (e3 < min_w) { x.w = min_w - off.w; dirty = true; } else if (e3 > max_w) { x.w = max_w - off.w; dirty = true; }
+        if (dirty) p[idx] = x;
+    }
+}
 """
 
 
 # Grid of the kernel's grid-stride loop: enough blocks to occupy the GPU; the loop covers the rest.
-_MAX_BLOCKS = 82 * 16
+_MAX_BLOCKS = 132 * 16
 
 
 def segments_of(features):
@@ -210,6 +266,7 @@ def merge_and_fake_quantize(segs, scale):
 
 
 _VALID_MAP_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_CSR_MAP_CACHE: dict[tuple[int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _valid_pairs(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -221,6 +278,24 @@ def _valid_pairs(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pair = (valid_rows, valid_groups)
         _VALID_MAP_CACHE[key] = pair
     return pair
+
+
+def _csr_groups(m: torch.Tensor, g_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Invert static row->group map into CSR (offsets, rows) for zero-copy gather-reduce."""
+    key = (id(m), g_rows, str(m.device))
+    cached = _CSR_MAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    valid_rows = torch.nonzero(m >= 0, as_tuple=False).flatten()
+    valid_groups = m[valid_rows].long()
+    order = torch.argsort(valid_groups, stable=True)
+    csr_rows = valid_rows[order].to(torch.int32).contiguous()
+    counts = torch.bincount(valid_groups, minlength=g_rows)
+    csr_offsets = torch.zeros(g_rows + 1, dtype=torch.int32, device=m.device)
+    csr_offsets[1:] = torch.cumsum(counts, dim=0).to(torch.int32)
+    cached = (csr_offsets.contiguous(), csr_rows)
+    _CSR_MAP_CACHE[key] = cached
+    return cached
 
 
 def factor_segments_of(features):
@@ -319,6 +394,7 @@ class _MergeFactorsFakeQuant(torch.autograd.Function):
         return out
 
     @staticmethod
+    @torch.compiler.disable
     def backward(ctx, grad):
         grad = grad.contiguous()
         grads = [None] * len(ctx.shapes)
@@ -326,26 +402,58 @@ class _MergeFactorsFakeQuant(torch.autograd.Function):
         p_idx = 0
         m_idx = 0
         cols = grad.shape[1]
+        use_csr = HAS_CUPY and _float4_addressable(grad)
+        csr_kernel = (
+            compile_kernel(("reduce_factors_csr",), _SRC, "reduce_factors_csr")
+            if use_csr
+            else None
+        )
+        cols4 = cols // 4
         for nf in ctx.factor_counts:
             nr = ctx.shapes[p_idx][0]
             g = grad[r0 : r0 + nr]
             grads[p_idx] = g
+            # Fast exact reductions for K32H3 regular strides (3 x 32 x 768):
+            # reuse g_block (3 x 768) to compute g_global (768) without re-reading the full 3x32x768 tensor.
+            k32_block = None
+            k32_global_slot = None
             for k in range(nf):
                 g_rows = ctx.shapes[p_idx + 1 + k][0]
-                # Fast exact reductions for K32H3 regular strides (3 x 32 x 768)
                 if nr == 3 * 32 * 768 and g_rows == 768:
-                    grads[p_idx + 1 + k] = g.view(3, 32, 768, cols).sum(dim=(0, 1))
+                    k32_global_slot = p_idx + 1 + k
                 elif nr == 3 * 32 * 768 and g_rows == 32 * 768:
                     grads[p_idx + 1 + k] = g.view(3, 32 * 768, cols).sum(dim=0)
                 elif nr == 3 * 32 * 768 and g_rows == 3 * 768:
-                    grads[p_idx + 1 + k] = (
-                        g.view(3, 32, 768, cols).sum(dim=1).reshape(3 * 768, cols)
-                    )
+                    k32_block = g.view(3, 32, 768, cols).sum(dim=1)
+                    grads[p_idx + 1 + k] = k32_block.reshape(3 * 768, cols)
+                elif use_csr and g_rows > 0:
+                    csr_offsets, csr_rows = _csr_groups(ctx.maps[m_idx + k], g_rows)
+                    gv = torch.empty(g_rows, cols, device=g.device, dtype=g.dtype)
+                    n4 = g_rows * cols4
+                    with cupy_stream(g.device):
+                        csr_kernel(
+                            (min((n4 + 255) // 256, _MAX_BLOCKS),),
+                            (256,),
+                            (
+                                gv.data_ptr(),
+                                g.data_ptr(),
+                                csr_offsets.data_ptr(),
+                                csr_rows.data_ptr(),
+                                np.int32(g_rows),
+                                np.int32(cols4),
+                            ),
+                        )
+                    grads[p_idx + 1 + k] = gv
                 else:
                     vr, vg = _valid_pairs(ctx.maps[m_idx + k])
                     gv = torch.zeros(g_rows, cols, device=g.device, dtype=g.dtype)
                     gv.index_add_(0, vg, g[vr])
                     grads[p_idx + 1 + k] = gv
+            if k32_global_slot is not None:
+                if k32_block is not None:
+                    grads[k32_global_slot] = k32_block.sum(dim=0)
+                else:
+                    grads[k32_global_slot] = g.view(3, 32, 768, cols).sum(dim=(0, 1))
             r0 += nr
             p_idx += 1 + nf
             m_idx += nf
@@ -357,3 +465,58 @@ def merge_factors_and_fake_quantize(segs, scale, do_quant: bool):
     maps = tuple(m for _, vf in segs for _, m in vf)
     params = [p for w, vf in segs for p in (w, *(v for v, _ in vf))]
     return _MergeFactorsFakeQuant.apply(scale, do_quant, factor_counts, maps, *params)
+
+
+@torch.compiler.disable
+def clip_stacked_weight_fused(
+    p: torch.Tensor,
+    virtual_w: torch.Tensor | None,
+    group_weights: list[torch.Tensor],
+    group_maps: list[torch.Tensor],
+    count: int,
+    out_f: int,
+    min_w: float,
+    max_w: float,
+) -> bool:
+    """Single-pass fused weight clipping for StackedLinear / FactorizedStackedLinear."""
+    if not HAS_CUPY or len(group_weights) > 4 or not _float4_addressable(p):
+        return False
+    if virtual_w is not None and not _float4_addressable(virtual_w):
+        return False
+    g_ptrs = [0, 0, 0, 0]
+    m_ptrs = [0, 0, 0, 0]
+    for k, (gw, gm) in enumerate(zip(group_weights, group_maps)):
+        if not _float4_addressable(gw) or not (
+            gm.is_cuda and gm.dtype == torch.int64 and gm.is_contiguous()
+        ):
+            return False
+        g_ptrs[k] = gw.data_ptr()
+        m_ptrs[k] = gm.data_ptr()
+    cols4 = p.shape[1] // 4
+    n4 = p.numel() // 4
+    with cupy_stream(p.device):
+        kernel = compile_kernel(
+            ("clip_stacked_weight",), _SRC, "clip_stacked_weight"
+        )
+        kernel(
+            (min((n4 + 255) // 256, _MAX_BLOCKS),),
+            (256,),
+            (
+                p.data_ptr(),
+                0 if virtual_w is None else virtual_w.data_ptr(),
+                g_ptrs[0],
+                m_ptrs[0],
+                g_ptrs[1],
+                m_ptrs[1],
+                g_ptrs[2],
+                m_ptrs[2],
+                g_ptrs[3],
+                m_ptrs[3],
+                np.int32(count),
+                np.int32(out_f),
+                np.int32(cols4),
+                np.float32(min_w),
+                np.float32(max_w),
+            ),
+        )
+    return True

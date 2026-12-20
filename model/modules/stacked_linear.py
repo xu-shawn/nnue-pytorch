@@ -103,6 +103,7 @@ class StackedLinear(nn.Module):
         x: torch.Tensor,
         ls_indices: torch.Tensor,
         fake_quantize_weights: bool = False,
+        allow_tf32: bool = False,
     ) -> torch.Tensor:
         weight = self.linear.weight
         bias = self.linear.bias
@@ -125,7 +126,10 @@ class StackedLinear(nn.Module):
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, weight, bias, self.count
         ):
-            return grouped_l1(x, weight, bias, ls_indices, self.count)
+            use_tf32 = bool(allow_tf32 and torch.backends.cuda.matmul.allow_tf32)
+            return grouped_l1(
+                x, weight, bias, ls_indices, self.count, use_tf32=use_tf32
+            )
 
         stacked_output = F.linear(x, weight, bias)
 
@@ -184,6 +188,7 @@ class FactorizedStackedLinear(StackedLinear):
         x: torch.Tensor,
         ls_indices: torch.Tensor,
         fake_quantize_weights: bool = False,
+        allow_tf32: bool = False,
     ) -> torch.Tensor:
         merged_weight = self.linear.weight + self.factorized_linear.weight.repeat(
             self.count, 1
@@ -209,7 +214,10 @@ class FactorizedStackedLinear(StackedLinear):
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, merged_weight, merged_bias, self.count
         ):
-            return grouped_l1(x, merged_weight, merged_bias, ls_indices, self.count)
+            use_tf32 = bool(allow_tf32 and torch.backends.cuda.matmul.allow_tf32)
+            return grouped_l1(
+                x, merged_weight, merged_bias, ls_indices, self.count, use_tf32=use_tf32
+            )
 
         stacked_output = F.linear(x, merged_weight, merged_bias)
 

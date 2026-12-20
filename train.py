@@ -434,6 +434,7 @@ def main():
         world_size=world_size,
         local_rank=local_rank,
         checkpoint_writer=checkpoint_writer,
+        ddp_bf16_comm=args.ddp_bf16_comm,
     )
 
     if actual_threads > 0:

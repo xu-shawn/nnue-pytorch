@@ -59,36 +59,66 @@ class NNUEModel(nn.Module):
                     p_data_fp32 = p.data
                     min_weight = group["min_weight"]
                     max_weight = group["max_weight"]
-                    if "virtual_params" in group:
-                        virtual_params = group["virtual_params"]
-                        xs = p_data_fp32.shape[0] // virtual_params.shape[0]
-                        ys = p_data_fp32.shape[1] // virtual_params.shape[1]
-                        expanded_virtual_layer = virtual_params.repeat(xs, ys)
-                        if min_weight is not None:
-                            min_weight = (
-                                p_data_fp32.new_full(p_data_fp32.shape, min_weight)
-                                - expanded_virtual_layer
-                            )
-                        if max_weight is not None:
-                            max_weight = (
-                                p_data_fp32.new_full(p_data_fp32.shape, max_weight)
-                                - expanded_virtual_layer
-                            )
-                    if "stacked_layer" in group:
-                        ge = group["stacked_layer"].group_expansion()
-                        if ge is not None:
-                            gw = ge[0].detach()
-                            if not torch.is_tensor(min_weight):
-                                min_weight = p_data_fp32.new_full(
-                                    p_data_fp32.shape, min_weight
-                                )
-                            if not torch.is_tensor(max_weight):
-                                max_weight = p_data_fp32.new_full(
-                                    p_data_fp32.shape, max_weight
-                                )
-                            min_weight = min_weight - gw
-                            max_weight = max_weight - gw
+                    has_v = "virtual_params" in group
+                    stacked = group.get("stacked_layer")
+                    has_g = stacked is not None and len(stacked.group_maps) > 0
+                    if not has_v and not has_g:
+                        p_data_fp32.clamp_(min_weight, max_weight)
+                        continue
+                    if (
+                        min_weight is not None
+                        and max_weight is not None
+                        and stacked is not None
+                        and p_data_fp32.is_cuda
+                    ):
+                        from .modules.feature_transformer.fused_weight_quant import (
+                            clip_stacked_weight_fused,
+                        )
+
+                        vp_data = group["virtual_params"].data if has_v else None
+                        g_ws = [fw.data for fw in stacked.group_factor_w] if has_g else []
+                        g_ms = (
+                            [
+                                getattr(stacked, f"group_map_{f_idx}")
+                                for f_idx in range(len(stacked.group_factor_w))
+                            ]
+                            if has_g
+                            else []
+                        )
+                        if clip_stacked_weight_fused(
+                            p_data_fp32,
+                            vp_data,
+                            g_ws,
+                            g_ms,
+                            stacked.count,
+                            stacked.out_features,
+                            min_weight,
+                            max_weight,
+                        ):
+                            continue
+                    # Fallback: add virtual + group offsets in place, clamp, then subtract back
+                    # (matching K32H3.clip_weights) to avoid allocating multiple
+                    # full-size (count*L2, L1) temporary tensors every step.
+                    if has_v:
+                        vp = group["virtual_params"].data
+                        xs = p_data_fp32.shape[0] // vp.shape[0]
+                        p_view = p_data_fp32.view(xs, vp.shape[0], vp.shape[1])
+                        v_view = vp.view(1, vp.shape[0], vp.shape[1])
+                        p_view.add_(v_view)
+                    gw = None
+                    if has_g:
+                        out_f = stacked.out_features
+                        in_f = stacked.in_features
+                        for f_idx, fw in enumerate(stacked.group_factor_w):
+                            m = getattr(stacked, f"group_map_{f_idx}").to(fw.device)
+                            contrib = fw.data.view(-1, out_f, in_f)[m]
+                            gw = contrib if gw is None else gw.add_(contrib)
+                        p_data_fp32.view(stacked.count, out_f, in_f).add_(gw)
                     p_data_fp32.clamp_(min_weight, max_weight)
+                    if gw is not None:
+                        p_data_fp32.view(stacked.count, out_f, in_f).sub_(gw)
+                    if has_v:
+                        p_view.sub_(v_view)
 
     @torch.no_grad()
     def zero_virtual_weights(self) -> None:

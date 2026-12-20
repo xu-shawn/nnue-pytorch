@@ -80,6 +80,28 @@ def _unwrap_module(module: nn.Module) -> nn.Module:
     return module
 
 
+def _clip_grad_norm_fast(parameters: Iterable[torch.Tensor], max_norm: float) -> None:
+    """Clip gradient L2 norm without rewriting all gradient buffers when already below max_norm.
+
+    PyTorch's ``clip_grad_norm_`` unconditionally scales every gradient tensor by
+    ``clamp(max_norm / (norm + 1e-6), max=1.0)`` (reading and writing ~12.8 GB
+    of HBM on L1=8192 every step even when clip_coef == 1.0).
+    """
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return
+    if grads[0].is_cuda:
+        norms = torch._foreach_norm(grads, 2.0)
+        total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
+        clip_coef = max_norm / (total_norm + 1e-6)
+        if not (clip_coef.item() >= 1.0):
+            torch._foreach_mul_(grads, clip_coef)
+        return
+    torch.nn.utils.clip_grad_norm_(
+        [p for p in parameters if p.grad is not None], max_norm
+    )
+
+
 class SimpleTrainer:
     """Training loop for NNUE.
 
@@ -104,6 +126,7 @@ class SimpleTrainer:
         world_size: int,
         local_rank: int,
         checkpoint_writer: Any | None = None,
+        ddp_bf16_comm: bool = False,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -170,6 +193,14 @@ class SimpleTrainer:
                 kwargs["device_ids"] = [self.local_rank]
                 kwargs["output_device"] = self.local_rank
             self._ddp_model = DDP(inner_model, **kwargs)
+            if ddp_bf16_comm and self.device.type == "cuda":
+                from torch.distributed.algorithms.ddp_comm_hooks import (
+                    default_hooks as ddp_default_hooks,
+                )
+
+                self._ddp_model.register_comm_hook(
+                    state=None, hook=ddp_default_hooks.bf16_compress_hook
+                )
 
     # ------------------------------------------------------------------
     # Helpers
@@ -341,9 +372,7 @@ class SimpleTrainer:
             loss.backward()
 
             if self.gradient_clip_val is not None and self.gradient_clip_val > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), self.gradient_clip_val
-                )
+                _clip_grad_norm_fast(self.model.parameters(), self.gradient_clip_val)
 
             self.optimizer.step()
 

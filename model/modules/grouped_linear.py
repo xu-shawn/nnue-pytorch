@@ -1,12 +1,12 @@
 """Selected-bucket L1 matmul for the H100 master-net workload.
 
-Only the requested K→N layer is evaluated: a per-bucket FP32 (IEEE) Triton matmul over
-the rows routed to each bucket. A GPU row map allows tiled FP32 forward and backward
-matmuls without sorting/copying the large activation tensor or reading bucket sizes on
-the host. Split reductions
-keep weight gradients parallel even when bucket populations differ. Input
-gradients remain dense: fake quantization uses STE, so a quantized zero can have
-a nonzero derivative.
+Only the requested K->N layer is evaluated: a per-bucket Triton matmul over
+the rows routed to each bucket. A GPU row map and compact non-empty tile map
+allow tiled forward and backward matmuls without sorting/copying the large
+activation tensor, launching empty CTAs, or reading bucket sizes on the host.
+Split reductions keep weight gradients parallel even when bucket populations
+differ. Input gradients remain dense: fake quantization uses STE, so a
+quantized zero can have a nonzero derivative.
 """
 
 import cupy as cp
@@ -15,6 +15,7 @@ import triton as tr
 import triton.language as tl
 
 _route_kernels = {}
+_tile_map_kernel = None
 
 
 @torch.compiler.disable(recursive=False)
@@ -36,7 +37,7 @@ extern "C" __global__ void route(const long long* ids,int* rows,int* counts,int 
  __syncthreads();
  if(t<BUCKETS)base[t]=atomicAdd(&counts[t],used[t]);
  __syncthreads();
- if(r<batch)rows[b*batch+base[b]+pos]=r;
+ if(r<batch)rows[(long long)b*batch+base[b]+pos]=r;
 }
 """,
             "route",
@@ -56,12 +57,72 @@ extern "C" __global__ void route(const long long* ids,int* rows,int* counts,int 
     return rows, counts
 
 
+@torch.compiler.disable(recursive=False)
+def _build_tile_map(counts, batch: int, bm: int):
+    """Build compact list of non-empty (bucket, m_tile) pairs on GPU with zero host sync.
+
+    Upper bound on total tiles across all buckets is ceil(batch / bm) + count.
+    """
+    global _tile_map_kernel
+    if _tile_map_kernel is None:
+        _tile_map_kernel = cp.RawKernel(
+            r"""
+extern "C" __global__ void build_tile_map(
+    const int* __restrict__ counts,
+    int* __restrict__ tile_bucket,
+    int* __restrict__ tile_p,
+    int* __restrict__ num_tiles,
+    int count,
+    int bm) {
+    if (threadIdx.x != 0) return;
+    int total = 0;
+    for (int b = 0; b < count; ++b) {
+        int c = counts[b];
+        int nt = (c + bm - 1) / bm;
+        for (int p = 0; p < nt; ++p) {
+            tile_bucket[total] = b;
+            tile_p[total] = p;
+            ++total;
+        }
+    }
+    num_tiles[0] = total;
+}
+""",
+            "build_tile_map",
+        )
+    count = counts.numel()
+    max_tiles = tr.cdiv(batch, bm) + count
+    tile_bucket = torch.empty(max_tiles, device=counts.device, dtype=torch.int32)
+    tile_p = torch.empty(max_tiles, device=counts.device, dtype=torch.int32)
+    num_tiles = torch.empty(1, device=counts.device, dtype=torch.int32)
+    stream = cp.cuda.ExternalStream(
+        torch.cuda.current_stream(counts.device).cuda_stream
+    )
+    _tile_map_kernel(
+        (1,),
+        (32,),
+        (
+            counts.data_ptr(),
+            tile_bucket.data_ptr(),
+            tile_p.data_ptr(),
+            num_tiles.data_ptr(),
+            count,
+            bm,
+        ),
+        stream=stream,
+    )
+    return tile_bucket, tile_p, num_tiles, max_tiles
+
+
 @tr.jit
 def _bucketed_input_gradient(
     G,
     W,
     R,
     C,
+    TB,
+    TP,
+    NT,
     DX,
     BATCH,
     K: tl.constexpr,
@@ -69,27 +130,32 @@ def _bucketed_input_gradient(
     BM: tl.constexpr,
     BK: tl.constexpr,
     BN: tl.constexpr,
+    PRECISION: tl.constexpr,
 ):
-    p = tl.program_id(0)
+    tid = tl.program_id(0)
     pk = tl.program_id(1)
-    bucket = tl.program_id(2)
-    count = tl.load(C + bucket)
-    if p * BM < count:
+    n_tiles = tl.load(NT)
+    if tid < n_tiles:
+        bucket = tl.load(TB + tid).to(tl.int64)
+        p = tl.load(TP + tid)
+        count = tl.load(C + bucket)
         m = p * BM + tl.arange(0, BM)
         k = pk * BK + tl.arange(0, BK)
-        n = tl.arange(0, BN)
-        rows = tl.load(R + bucket * BATCH + m, m < count, 0)
-        g = tl.load(
-            G + rows[:, None] * N + n[None, :],
-            (m[:, None] < count) & (n[None, :] < N),
-            0,
-        )
-        w = tl.load(
-            W + (bucket * N + n[:, None]) * K + k[None, :],
-            (n[:, None] < N) & (k[None, :] < K),
-            0,
-        )
-        acc = tl.dot(g, w, input_precision="ieee")
+        rows = tl.load(R + bucket * BATCH + m, m < count, 0).to(tl.int64)
+        acc = tl.zeros((BM, BK), dtype=tl.float32)
+        for n0 in range(0, N, BN):
+            n = n0 + tl.arange(0, BN)
+            g = tl.load(
+                G + rows[:, None] * N + n[None, :],
+                (m[:, None] < count) & (n[None, :] < N),
+                0.0,
+            )
+            w = tl.load(
+                W + (bucket * N + n[:, None]) * K + k[None, :],
+                (n[:, None] < N) & (k[None, :] < K),
+                0.0,
+            )
+            acc = tl.dot(g, w, acc, input_precision=PRECISION)
         tl.store(
             DX + rows[:, None] * K + k[None, :],
             acc,
@@ -111,86 +177,60 @@ def _bucketed_weight_gradient(
     BM: tl.constexpr,
     BK: tl.constexpr,
     BN: tl.constexpr,
+    N_TILES: tl.constexpr,
+    PRECISION: tl.constexpr,
 ):
     pk = tl.program_id(0)
-    b = tl.program_id(1)
+    bs_n = tl.program_id(1)
+    pn = bs_n % N_TILES
+    b = bs_n // N_TILES
     s = tl.program_id(2)
+    b64 = b.to(tl.int64)
+    s64 = s.to(tl.int64)
     k = pk * BK + tl.arange(0, BK)
-    n = tl.arange(0, BN)
+    n = pn * BN + tl.arange(0, BN)
     mi = tl.arange(0, BM)
     count = tl.load(C + b)
-    acc = tl.full((BN, BK), 0, tl.float32)
+    acc = tl.zeros((BN, BK), dtype=tl.float32)
     for start in range(s * BM, count, BM * SPLIT):
         m = start + mi
-        rows = tl.load(R + b * BATCH + m, m < count, 0)
+        rows = tl.load(R + b64 * BATCH + m, m < count, 0).to(tl.int64)
         x = tl.load(
             X + rows[:, None] * K + k[None, :],
             (m[:, None] < count) & (k[None, :] < K),
-            0,
+            0.0,
         )
         g = tl.load(
             G + rows[None, :] * N + n[:, None],
             (m[None, :] < count) & (n[:, None] < N),
-            0,
+            0.0,
         )
-        acc = tl.dot(g, x, acc, input_precision="ieee")
+        acc = tl.dot(g, x, acc, input_precision=PRECISION)
     tl.store(
-        P + ((b * SPLIT + s) * N + n[:, None]) * K + k[None, :],
+        P + ((b64 * SPLIT + s64) * N + n[:, None].to(tl.int64)) * K + k[None, :],
         acc,
         (n[:, None] < N) & (k[None, :] < K),
     )
 
 
 @tr.jit
-def _bucketed_bias_gradient(
-    G,
-    R,
-    C,
-    Q,
-    BATCH,
-    N: tl.constexpr,
-    SPLIT: tl.constexpr,
-    BN: tl.constexpr,
-):
-    b = tl.program_id(0)
-    s = tl.program_id(1)
-    n = tl.arange(0, BN)
-    mi = tl.arange(0, 128)
-    count = tl.load(C + b)
-    acc = tl.full((BN,), 0, tl.float32)
-    for start in range(s * 128, count, 128 * SPLIT):
-        m = start + mi
-        rows = tl.load(R + b * BATCH + m, m < count, 0)
-        g = tl.load(
-            G + rows[:, None] * N + n[None, :],
-            (m[:, None] < count) & (n[None, :] < N),
-            0,
-        )
-        acc += tl.sum(g, 0)
-    tl.store(Q + (b * SPLIT + s) * N + n, acc, n < N)
-
-
-@tr.jit
 def _sum_gradient_partials(
     P,
-    Q,
     W,
-    B,
     K: tl.constexpr,
     N: tl.constexpr,
     SPLIT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     b = tl.program_id(0)
+    b64 = b.to(tl.int64)
     i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    s = tl.arange(0, SPLIT)
-    p = tl.load(
-        P + b * SPLIT * N * K + s[:, None] * N * K + i[None, :], i[None, :] < N * K, 0
-    )
-    tl.store(W + b * N * K + i, tl.sum(p, 0), i < N * K)
-    if tl.program_id(1) == 0:
-        q = tl.load(Q + b * SPLIT * N + s[:, None] * N + i[None, :], i[None, :] < N, 0)
-        tl.store(B + b * N + i, tl.sum(q, 0), i < N)
+    nk: tl.constexpr = N * K
+    p_base = P + b64 * SPLIT * nk
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for s in range(0, SPLIT):
+        acc += tl.load(p_base + s * nk + i, i < nk, 0.0)
+    tl.store(W + b64 * nk + i, acc, i < nk)
 
 
 @tr.jit
@@ -200,6 +240,9 @@ def _bucketed_forward(
     BIAS,
     R,
     C,
+    TB,
+    TP,
+    NT,
     OUT,
     BATCH,
     K: tl.constexpr,
@@ -207,39 +250,47 @@ def _bucketed_forward(
     BM: tl.constexpr,
     BK: tl.constexpr,
     BN: tl.constexpr,
+    PRECISION: tl.constexpr,
+    SEPARATE_CHUNKS: tl.constexpr,
 ):
-    p = tl.program_id(0)
-    bucket = tl.program_id(1)
-    count = tl.load(C + bucket)
-    if p * BM < count:
+    tid = tl.program_id(0)
+    pn = tl.program_id(1)
+    n_tiles = tl.load(NT)
+    if tid < n_tiles:
+        bucket = tl.load(TB + tid).to(tl.int64)
+        p = tl.load(TP + tid)
+        count = tl.load(C + bucket)
         m = p * BM + tl.arange(0, BM)
-        rows = tl.load(R + bucket * BATCH + m, m < count, 0)
-        n = tl.arange(0, BN)
-        acc = tl.full((BM, BN), 0, tl.float32)
+        rows = tl.load(R + bucket * BATCH + m, m < count, 0).to(tl.int64)
+        n = pn * BN + tl.arange(0, BN)
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
         for k0 in range(0, K, BK):
             k = k0 + tl.arange(0, BK)
             x = tl.load(
                 X + rows[:, None] * K + k[None, :],
                 (m[:, None] < count) & (k[None, :] < K),
-                0,
+                0.0,
             )
             w = tl.load(
                 W + (bucket * N + n[None, :]) * K + k[:, None],
                 (n[None, :] < N) & (k[:, None] < K),
-                0,
+                0.0,
             )
-            part = tl.dot(x, w, input_precision="ieee")
-            # identity asm keeps the per-chunk sum separate (no fusion into one 1024-long chain)
-            part = tl.inline_asm_elementwise(
-                "mov.b32 $0, $1;",
-                "=r,r",
-                [part],
-                dtype=tl.float32,
-                is_pure=True,
-                pack=1,
-            )
-            acc += part
-        b = tl.load(BIAS + bucket * N + n, n < N, 0)
+            if SEPARATE_CHUNKS:
+                part = tl.dot(x, w, input_precision=PRECISION)
+                # identity asm keeps the per-chunk sum separate (no fusion into one long chain)
+                part = tl.inline_asm_elementwise(
+                    "mov.b32 $0, $1;",
+                    "=r,r",
+                    [part],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                acc += part
+            else:
+                acc = tl.dot(x, w, acc, input_precision=PRECISION)
+        b = tl.load(BIAS + bucket * N + n, n < N, 0.0)
         tl.store(
             OUT + rows[:, None] * N + n[None, :],
             acc + b[None, :],
@@ -247,59 +298,95 @@ def _bucketed_forward(
         )
 
 
-def _forward(x, weight, bias, rows, counts, bm=128, bk=16, num_warps=2):
-    """Per-bucket fp32 (IEEE) matmul over the routed rows: each output is a fixed-order sum of
-    16-wide dot products plus the bias, independent of the ambient TF32 setting."""
+def _forward(x, weight, bias, rows, counts, use_tf32=False):
+    """Per-bucket matmul over the routed rows using a compact non-empty tile map."""
     batch, k = x.shape
     count = counts.numel()  # Tensor metadata; no GPU-to-CPU synchronization.
     n = weight.shape[0] // count
     out = torch.empty((batch, n), device=x.device, dtype=x.dtype)
-    _bucketed_forward[(tr.cdiv(batch, bm), count)](
+    precision = "tf32" if use_tf32 else "ieee"
+    if k <= 2048 and n <= 32 and not use_tf32:
+        bm, bk, bn, num_warps, separate = 128, 16, max(16, tr.next_power_of_2(n)), 2, True
+    elif n <= 32:
+        bm, bk, bn, num_warps, separate = 128, 64, max(16, tr.next_power_of_2(n)), 4, False
+    elif n <= 64:
+        bm, bk, bn, num_warps, separate = 64, 64, 64, 4, False
+    else:
+        # 64x128 tile with 8 warps keeps 32 acc regs/thread and reads X once.
+        bm, bk, bn, num_warps, separate = 64, 64, 128, 8, False
+    n_tiles = tr.cdiv(n, bn)
+    tb, tp, nt, max_tiles = _build_tile_map(counts, batch, bm)
+    _bucketed_forward[(max_tiles, n_tiles)](
         x,
         weight,
         bias,
         rows,
         counts,
+        tb,
+        tp,
+        nt,
         out,
         batch,
         k,
         n,
         bm,
         bk,
-        max(16, tr.next_power_of_2(n)),
+        bn,
+        precision,
+        separate,
         num_warps=num_warps,
     )
     return out
 
 
-def _input_gradient(g, w, rows, counts, k, bm=32, bk=64):
-    out = torch.empty((len(g), k), device=g.device, dtype=g.dtype)
-    _bucketed_input_gradient[(tr.cdiv(len(g), bm), tr.cdiv(k, bk), counts.numel())](
+def _input_gradient(g, w, rows, counts, k, use_tf32=False):
+    batch = len(g)
+    n = g.shape[1]
+    bn = min(64, max(16, tr.next_power_of_2(n)))
+    if k > 2048 and n >= 64:
+        bm, bk, num_warps = 64, 128, 8
+    elif bn >= 64:
+        bm, bk, num_warps = 64, 64, 4
+    else:
+        bm, bk, num_warps = 128, 64, 4
+    precision = "tf32" if use_tf32 else "ieee"
+    out = torch.empty((batch, k), device=g.device, dtype=g.dtype)
+    tb, tp, nt, max_tiles = _build_tile_map(counts, batch, bm)
+    _bucketed_input_gradient[(max_tiles, tr.cdiv(k, bk))](
         g,
         w,
         rows,
         counts,
+        tb,
+        tp,
+        nt,
         out,
-        len(g),
+        batch,
         k,
-        g.shape[1],
+        n,
         bm,
         bk,
-        max(16, tr.next_power_of_2(g.shape[1])),
-        num_warps=4,
+        bn,
+        precision,
+        num_warps=num_warps,
     )
     return out
 
 
-def _weight_and_bias_gradient(x, g, rows, counts, split=8, bm=32, bk=32):
+def _weight_and_bias_gradient(x, g, rows, counts, indices, use_tf32=False):
     batch, k = x.shape
     n = g.shape[1]
     count = counts.numel()  # Tensor metadata; no GPU-to-CPU synchronization.
+    bn = min(64, max(16, tr.next_power_of_2(n)))
+    n_tiles = tr.cdiv(n, bn)
+    precision = "tf32" if use_tf32 else "ieee"
+    if k > 2048:
+        split, bm, bk = 4, 64, 64
+    else:
+        split, bm, bk = 16, 32, 32
     p = torch.empty((count, split, n, k), device=x.device, dtype=x.dtype)
-    q = torch.empty((count, split, n), device=x.device, dtype=x.dtype)
     w = torch.empty((count * n, k), device=x.device, dtype=x.dtype)
-    b = torch.empty(count * n, device=x.device, dtype=x.dtype)
-    _bucketed_weight_gradient[(tr.cdiv(k, bk), count, split)](
+    _bucketed_weight_gradient[(tr.cdiv(k, bk), count * n_tiles, split)](
         x,
         g,
         rows,
@@ -311,40 +398,43 @@ def _weight_and_bias_gradient(x, g, rows, counts, split=8, bm=32, bk=32):
         split,
         bm,
         bk,
-        max(16, tr.next_power_of_2(n)),
+        bn,
+        n_tiles,
+        precision,
         num_warps=4,
     )
-    _bucketed_bias_gradient[(count, split)](
-        g, rows, counts, q, batch, n, split, max(16, tr.next_power_of_2(n)), num_warps=4
+    _sum_gradient_partials[(count, tr.cdiv(n * k, 256))](
+        p, w, k, n, split, 256, num_warps=4
     )
-    _sum_gradient_partials[(count, tr.cdiv(n * k, 128))](
-        p, q, w, b, k, n, split, 128, num_warps=4
-    )
-    return w, b
+    b = torch.zeros((count, n), device=g.device, dtype=g.dtype)
+    b.index_add_(0, indices, g)
+    return w, b.reshape(-1)
 
 
 class _GroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, indices, count):
+    def forward(ctx, x, weight, bias, indices, count, use_tf32):
         x = x.contiguous()
         weight = weight.contiguous()
         indices = indices.flatten().to(torch.int64).contiguous()
         rows, counts = _route_rows(indices, count)
-        ctx.save_for_backward(x, weight, rows, counts)
-        return _forward(x, weight, bias.contiguous(), rows, counts)
+        ctx.use_tf32 = use_tf32
+        ctx.save_for_backward(x, weight, rows, counts, indices)
+        return _forward(x, weight, bias.contiguous(), rows, counts, use_tf32=use_tf32)
 
     @staticmethod
     def backward(ctx, grad_output):
-        x, weight, rows, counts = ctx.saved_tensors
+        x, weight, rows, counts, indices = ctx.saved_tensors
         grad_output = grad_output.contiguous()
+        use_tf32 = ctx.use_tf32
         # Quantized zero activations still need dense STE input gradients.
         grad_input = _input_gradient(
-            grad_output, weight, rows, counts, x.shape[1], 128, 64
+            grad_output, weight, rows, counts, x.shape[1], use_tf32=use_tf32
         )
         grad_weight, grad_bias = _weight_and_bias_gradient(
-            x, grad_output, rows, counts, 16, 32, 32
+            x, grad_output, rows, counts, indices, use_tf32=use_tf32
         )
-        return grad_input, grad_weight, grad_bias, None, None
+        return grad_input, grad_weight, grad_bias, None, None, None
 
 
 # Measured on GH200 (batch 32768, l2 32, widths 1024/1152, fwd+bwd): the dense
@@ -374,7 +464,7 @@ def grouped_l1_applicable(x, weight, bias, count: int) -> bool:
         and x.dtype == weight.dtype == bias.dtype == torch.float32
         and not torch.is_autocast_enabled()
         and weight.shape[0] == n * count
-        and 64 <= k <= 4096
+        and 64 <= k <= 16384
         and k % 64 == 0
         and 1 <= n <= 128
         and count <= 256
@@ -386,11 +476,11 @@ def grouped_l1_applicable(x, weight, bias, count: int) -> bool:
 
 
 @torch.compiler.disable
-def grouped_l1(x, weight, bias, indices, count=8):
-    """FP32 K→N linear, 1 <= N <= 128, 1 <= count <= 256; indices in [0, count).
+def grouped_l1(x, weight, bias, indices, count=8, use_tf32=False):
+    """FP32 K->N linear, 1 <= N <= 128, 1 <= count <= 256; indices in [0, count).
 
     Bucket counts stay on the GPU. Parameters and output row order are identical
-    to a dense K→(count*N) linear followed by selection. First-order training only,
+    to a dense K->(count*N) linear followed by selection. First-order training only,
     as with the custom feature transformer. The caller handles other shapes.
     """
-    return _GroupedLinear.apply(x, weight, bias, indices, count)
+    return _GroupedLinear.apply(x, weight, bias, indices, count, use_tf32)
