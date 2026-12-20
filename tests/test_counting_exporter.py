@@ -4,7 +4,7 @@ import torch
 
 import model as M
 from model.config import NNUEConfig
-from model.utils.serialize import CountingExporter, NNUEWriter
+from model.utils.serialize import CountingExporter, NNUEWriter, estimate_nnue_size
 
 
 class TestCountingExporter(unittest.TestCase):
@@ -32,6 +32,13 @@ class TestCountingExporter(unittest.TestCase):
             actual,
             counting.size,
             f"counting exporter ({counting.size}) != actual ({actual}) "
+            f"for features={features} l1={l1} l2={l2} l3={l3}",
+        )
+        estimated = estimate_nnue_size(features, config.model_config, description)
+        self.assertEqual(
+            actual,
+            estimated,
+            f"estimate_nnue_size ({estimated}) != actual ({actual}) "
             f"for features={features} l1={l1} l2={l2} l3={l3}",
         )
         return counting.size
@@ -69,6 +76,16 @@ class TestCountingExporter(unittest.TestCase):
         writer = NNUEWriter(nnue.model, verbose=False)
         self.assertIsInstance(writer.buf, bytearray)
         self.assertGreater(len(writer.buf), 0)
+
+    def test_wide_l1_estimate_size(self):
+        """estimate_nnue_size handles wide L1=8192 without allocating weights."""
+        config = NNUEConfig()
+        config.features = "Full_Threats+PP_3Wide+K32H3^"
+        config.model_config.L1 = 8192
+        config.model_config.L2 = 128
+        config.model_config.L3 = 64
+        size = estimate_nnue_size(config.features, config.model_config)
+        self.assertGreater(size, 1_200_000_000)
 
 
 if __name__ == "__main__":

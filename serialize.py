@@ -16,7 +16,7 @@ except ImportError as e:
     DataloaderSkipConfig = None
 
 import model as M
-from model.utils.serialize import CountingExporter, NNUEWriter
+from model.utils.serialize import CountingExporter, NNUEWriter, estimate_nnue_size
 
 
 @dataclass(frozen=True)
@@ -92,19 +92,17 @@ class EstimateConfig:
 
 
 def main():
-    # --estimate-size: dry-run the NNUEWriter with a CountingExporter to print
-    # the expected .nnue size from the model config alone (no source/target)
+    # --estimate-size: compute the expected .nnue size from the model config
+    # alone without instantiating model weights
     if "--estimate-size" in sys.argv:
         sys.argv.remove("--estimate-size")
         args = tyro.cli(EstimateConfig)
         nnue_config = args.nnue_config
 
-        nnue = M.NNUE(config=nnue_config)
-        counting = CountingExporter()
-        NNUEWriter(nnue.model, verbose=False, exporter=counting)
+        estimated = estimate_nnue_size(nnue_config.features, nnue_config.model_config)
         print(
-            f"Estimated .nnue size: {counting.size:,} bytes "
-            f"({counting.size / 2**20:.1f} MiB)"
+            f"Estimated .nnue size: {estimated:,} bytes "
+            f"({estimated / 2**20:.1f} MiB)"
         )
         return
 

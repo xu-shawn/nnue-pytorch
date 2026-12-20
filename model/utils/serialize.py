@@ -12,7 +12,9 @@ from torch import nn
 
 from ..config import ModelConfig
 from ..model import NNUEModel
-from ..modules.stack_table import table_to_str
+from ..modules import get_feature_cls
+from ..modules.layer_stacks import stack_count, stack_keys
+from ..modules.stack_table import table_from_str, table_to_str
 
 
 def ascii_hist(name, x, bins=7):
@@ -92,6 +94,59 @@ class CountingExporter:
         self.size += len(data)
 
 
+def estimate_nnue_size(
+    feature_name: str,
+    config: ModelConfig,
+    description: str | None = None,
+) -> int:
+    """Compute the exact serialized .nnue byte size from config without allocating weights."""
+    if description is None:
+        description = DEFAULT_DESCRIPTION
+
+    if config.L1 % 2 != 0:
+        raise ValueError(f"l1_size must be even, got {config.L1}.")
+
+    raw_count = stack_count(stack_keys(config.ls_keys))
+    if config.ls_remap_table:
+        remap = table_from_str(config.ls_remap_table, raw_count)
+        assert all(remap[r] == r for r in remap), (
+            "a fallback stack must not be remapped itself"
+        )
+        count = sum(s == r for s, r in enumerate(remap))
+    else:
+        count = raw_count
+
+    size = 0
+    # 1. Plaintext header: version, hash, desc_len, encoded description
+    size += 4 + 4 + 4 + len(description.encode("utf-8"))
+    # Stack table: hash, raw_count, count, raw_count uint16s
+    size += 4 + 4 + 4 + 2 * raw_count
+
+    # 2. Feature transformer: hash, L1 int16 biases, real feature weights
+    size += 4
+    size += config.L1 * torch.empty(0, dtype=torch.int16).element_size()
+    for fc in get_feature_cls(feature_name):
+        dtype_bytes = torch.empty(0, dtype=fc.EXPORT_WEIGHT_DTYPE).element_size()
+        size += fc.NUM_REAL_FEATURES * config.L1 * dtype_bytes
+
+    # 3. Layer stacks: count buckets of (fc_hash, l1, l2, output)
+    i32_bytes = torch.empty(0, dtype=torch.int32).element_size()
+    i8_bytes = torch.empty(0, dtype=torch.int8).element_size()
+
+    def fc_bytes(in_features: int, out_features: int) -> int:
+        padded_in = ((in_features + 31) // 32) * 32
+        return out_features * i32_bytes + out_features * padded_in * i8_bytes
+
+    per_bucket = (
+        4
+        + fc_bytes(2 * config.L1 // 2, config.L2)
+        + fc_bytes(config.L2 * 2, config.L3)
+        + fc_bytes(config.L2 * 2 + config.L3 * 2, 1)
+    )
+    size += count * per_bucket
+    return size
+
+
 class NNUEWriter:
     """
     All values are stored in little endian.
@@ -131,19 +186,31 @@ class NNUEWriter:
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
         self.write_feature_transformer(model)
-        for bucket, (l1, l2, output) in enumerate(
-            layer_stacks.get_coalesced_layer_stacks()
-        ):
-            self.int32(fc_hash)  # FC layers hash
-            self.write_fc_layer(
-                model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
-            )
+        if isinstance(self.exporter, CountingExporter) and not self.verbose:
+            i32_bytes = torch.empty(0, dtype=torch.int32).element_size()
+            i8_bytes = torch.empty(0, dtype=torch.int8).element_size()
+            per_bucket = 4
+            for layer in (layer_stacks.l1, layer_stacks.l2, layer_stacks.output):
+                padded_in = ((layer.in_features + 31) // 32) * 32
+                per_bucket += (
+                    layer.out_features * i32_bytes
+                    + layer.out_features * padded_in * i8_bytes
+                )
+            self.exporter.size += layer_stacks.count * per_bucket
+        else:
+            for bucket, (l1, l2, output) in enumerate(
+                layer_stacks.get_coalesced_layer_stacks()
+            ):
+                self.int32(fc_hash)  # FC layers hash
+                self.write_fc_layer(
+                    model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
+                )
+                self.write_fc_layer(
+                    model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
+                )
+                self.write_fc_layer(
+                    model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
+                )
 
     @property
     def buf(self) -> bytearray:
@@ -181,11 +248,21 @@ class NNUEWriter:
         self.exporter.extend(encoded_description)
 
     def write_tensor(self, arr: torch.Tensor) -> None:
+        if isinstance(self.exporter, CountingExporter):
+            self.exporter.size += arr.numel() * arr.element_size()
+            return
         arr = arr.detach().flatten().cpu().numpy()
         self.exporter.extend(arr.tobytes())
 
     def write_feature_transformer(self, model: NNUEModel) -> None:
         layer = model.input
+
+        if isinstance(self.exporter, CountingExporter) and not self.verbose:
+            self.exporter.size += model.L1 * torch.empty(0, dtype=torch.int16).element_size()
+            for f in layer.features:
+                dtype_bytes = torch.empty(0, dtype=f.EXPORT_WEIGHT_DTYPE).element_size()
+                self.exporter.size += f.NUM_REAL_FEATURES * model.L1 * dtype_bytes
+            return
 
         bias = layer.bias.data[: model.L1]
 
