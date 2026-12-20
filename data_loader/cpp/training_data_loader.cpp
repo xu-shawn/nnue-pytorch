@@ -914,7 +914,7 @@ FenBatch* FenBatchStream::next() {
 std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkipConfig config) {
     if (!config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
         && config.early_fen_skipping < 0 && config.soft_early_fen_skipping <= 0
-        && config.decided_score <= 0)
+        && config.decided_score <= 0 && !config.tree_pc_filter)
     {
         return nullptr;
     }
@@ -1035,9 +1035,85 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             early_ply_accept_prob = std::move(early_ply_accept_prob)](const TrainingDataEntry& e) {
         static constexpr int    VALUE_NONE = 32002;
 
+        static thread_local double pc_history_passed[33]   = {0};
+        static thread_local double pc_history_passed_total = 0;
+
         if (e.ply == TREE_SAMPLE_PLY)
-            return e.score == VALUE_NONE
-                || rng::get_thread_local_rng()() < tree_sample_skip_threshold;
+        {
+            if (e.score == VALUE_NONE)
+                return true;
+
+            auto& tree_prng = rng::get_thread_local_rng();
+            if (!config.tree_pc_filter)
+                return tree_prng() < tree_sample_skip_threshold;
+
+            // Piece Count Filter for tree samples: their own arrival history and the mix of
+            // the accepted game positions (the spline target until enough of those are seen),
+            // scaled so that tree_sample_accept of them pass.
+            const int tree_pc = e.pos.piecesBB().count();
+            if (tree_pc < 0 || tree_pc > 32)
+                return true;
+
+            static thread_local double   tree_scale            = 0.0;
+            static thread_local double   tree_pc_history[33]   = {0};
+            static thread_local double   tree_pc_history_total = 0;
+            static thread_local uint64_t tree_step_count       = 0;
+
+            tree_pc_history[tree_pc] += 1.0;
+            tree_pc_history_total += 1.0;
+            tree_step_count++;
+
+            const double tree_accept = std::clamp(config.tree_sample_accept, 0.0, 1.0);
+
+            const bool use_game_mix = pc_history_passed_total >= 10000.0;
+            auto       tree_target  = [&](int i) {
+                return use_game_mix ? pc_history_passed[i] / pc_history_passed_total
+                                    : target_pc_weights_lut[i] / target_pc_weights_total;
+            };
+
+            bool tree_should_update =
+              (tree_step_count == 100 || tree_step_count == 500 || tree_step_count == 1000
+               || tree_step_count == 2500 || tree_step_count == 5000
+               || (tree_step_count > 5000 && tree_step_count % 10000 == 0));
+
+            if (tree_should_update)
+            {
+                // accept(pc) = min(1, scale * target share / arrival share)
+                auto accepted_share = [&](double scale) {
+                    double sum = 0.0;
+                    for (int i = 0; i < 33; ++i)
+                        sum += std::min(tree_pc_history[i],
+                                        scale * tree_pc_history_total * tree_target(i));
+                    return sum / tree_pc_history_total;
+                };
+
+                double lo = 0.0, hi = 1.0;
+                while (accepted_share(hi) < tree_accept && hi < 1e6)
+                    hi *= 2.0;
+                for (int i = 0; i < 50; ++i)
+                {
+                    const double mid = 0.5 * (lo + hi);
+                    (accepted_share(mid) < tree_accept ? lo : hi) = mid;
+                }
+                tree_scale = hi;
+
+                if (tree_step_count >= 10000 && tree_step_count % 10000 == 0)
+                {
+                    for (int i = 0; i < 33; ++i)
+                        tree_pc_history[i] *= 0.5;
+                    tree_pc_history_total *= 0.5;
+                }
+            }
+
+            double tree_accept_prob = tree_accept;
+            if (tree_scale > 0.0)
+                tree_accept_prob = tree_scale * tree_pc_history_total * tree_target(tree_pc)
+                                 / tree_pc_history[tree_pc];
+            tree_accept_prob = std::clamp(tree_accept_prob, 0.0, 1.0);
+
+            return tree_prng() < static_cast<uint64_t>((1.0 - tree_accept_prob)
+                                                       * static_cast<double>(~0ULL));
+        }
 
         static thread_local int last_ply   = -1;
         static thread_local int last_score = VALUE_NONE;
@@ -1107,9 +1183,7 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
         static thread_local double   alpha                   = 1.0;
         static thread_local double   pc_history_all[33]      = {0};
-        static thread_local double   pc_history_passed[33]   = {0};
         static thread_local double   pc_history_all_total    = 0;
-        static thread_local double   pc_history_passed_total = 0;
         static thread_local uint64_t step_count              = 0;
 
         const double max_pc_skip_rate = 0.975;
