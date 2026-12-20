@@ -13,6 +13,7 @@ import numpy as np
 KEY_DISTANCE = {
     "pawnhalf": [[0, 1, 2], [1, 0, 1], [2, 1, 0]],
     "manyoffi": [[0, 1], [1, 0]],
+    "rooks": [[0, 1], [1, 0]],
 }
 
 
