@@ -83,6 +83,54 @@ struct K32H3 {
     }
 };
 
+struct K32H4 {
+    static constexpr std::string_view NAME = "K32H4";
+
+    static constexpr int NUM_SQ              = 64;
+    static constexpr int NUM_PT              = 12;
+    static constexpr int NUM_PLANES          = NUM_SQ * NUM_PT;
+    static constexpr int NUM_KING_BUCKETS    = NUM_SQ / 2;
+    static constexpr int NUM_STATES          = 4;
+    static constexpr int NUM_BUCKETS         = NUM_KING_BUCKETS * NUM_STATES;
+    static constexpr int INPUTS              = NUM_PLANES * NUM_BUCKETS;
+    static constexpr int MAX_ACTIVE_FEATURES = 32;
+
+    static int block_idx(const Position& pos, Color color) {
+        const Color opp = !color;
+        if (pos.piecesBB(Piece(PieceType::Queen, opp)).any())
+        {
+            const Bitboard nonOff = pos.piecesBB(Piece(PieceType::Pawn, opp))
+                                  | pos.piecesBB(Piece(PieceType::King, opp))
+                                  | pos.piecesBB(Piece(PieceType::Queen, opp));
+            const int oppOff = (pos.piecesBB(opp) & ~nonOff).count();
+            return oppOff >= 2 ? 3 : 2;
+        }
+        for (Color c : {Color::White, Color::Black})
+            if (pos.piecesBB(Piece(PieceType::Rook, c)).any()
+                || pos.piecesBB(Piece(PieceType::Queen, c)).any())
+                return 1;
+        return 0;
+    }
+
+    static std::pair<int, int>
+    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
+        auto&      pos    = e.pos;
+        const auto ksq    = pos.kingSquare(color);
+        const int  kb     = K32H3::KingBuckets[static_cast<int>(orient_flip_2(color, ksq, ksq))];
+        const int  bucket = block_idx(pos, color) * NUM_KING_BUCKETS + kb;
+
+        int j = 0;
+        for (Square sq : pos.piecesBB())
+        {
+            const Piece p     = pos.pieceAt(sq);
+            const int   p_idx = static_cast<int>(p.type()) * 2 + (p.color() != color);
+            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + p_idx * NUM_SQ
+                          + bucket * NUM_PLANES;
+        }
+        return {j, INPUTS};
+    }
+};
+
 // Pawn attackers no longer target pawns; those relationships are represented by PP_3Wide.
 constexpr int numvalidtargets[6] = {4, 10, 8, 8, 10, 0};
 
@@ -425,6 +473,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
+    if (name == "K32H4")
+        return std::make_unique<SimpleExtractor<K32H4>>();
     return nullptr;
 }
 

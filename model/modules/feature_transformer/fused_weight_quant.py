@@ -332,15 +332,22 @@ class _MergeFactorsFakeQuant(torch.autograd.Function):
             grads[p_idx] = g
             for k in range(nf):
                 g_rows = ctx.shapes[p_idx + 1 + k][0]
-                # Fast exact reductions for K32H3 regular strides (3 x 32 x 768)
-                if nr == 3 * 32 * 768 and g_rows == 768:
-                    grads[p_idx + 1 + k] = g.view(3, 32, 768, cols).sum(dim=(0, 1))
-                elif nr == 3 * 32 * 768 and g_rows == 32 * 768:
-                    grads[p_idx + 1 + k] = g.view(3, 32 * 768, cols).sum(dim=0)
-                elif nr == 3 * 32 * 768 and g_rows == 3 * 768:
-                    grads[p_idx + 1 + k] = (
-                        g.view(3, 32, 768, cols).sum(dim=1).reshape(3 * 768, cols)
-                    )
+                # Fast exact reductions for K32H3/K32H4 regular strides (S x 32 x 768)
+                if nr % (32 * 768) == 0 and (nr // (32 * 768)) in (3, 4):
+                    ns = nr // (32 * 768)
+                    if g_rows == 768:
+                        grads[p_idx + 1 + k] = g.view(ns, 32, 768, cols).sum(dim=(0, 1))
+                    elif g_rows == 32 * 768:
+                        grads[p_idx + 1 + k] = g.view(ns, 32 * 768, cols).sum(dim=0)
+                    elif g_rows == ns * 768:
+                        grads[p_idx + 1 + k] = (
+                            g.view(ns, 32, 768, cols).sum(dim=1).reshape(ns * 768, cols)
+                        )
+                    else:
+                        vr, vg = _valid_pairs(ctx.maps[m_idx + k])
+                        gv = torch.zeros(g_rows, cols, device=g.device, dtype=g.dtype)
+                        gv.index_add_(0, vg, g[vr])
+                        grads[p_idx + 1 + k] = gv
                 else:
                     vr, vg = _valid_pairs(ctx.maps[m_idx + k])
                     gv = torch.zeros(g_rows, cols, device=g.device, dtype=g.dtype)

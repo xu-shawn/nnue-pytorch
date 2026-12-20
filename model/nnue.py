@@ -255,7 +255,7 @@ class NNUE(nn.Module):
                 if not getattr(f, "hier_factors", False):
                     continue
                 fname = type(f).__name__
-                if fname == "K32H3":
+                if fname in ("K32H3", "K32H4"):
                     k32_global_ids.add(id(f.virtual_weight))
                     k32_sub_ids.add(id(f.virtual_king_weight))
                     k32_sub_ids.add(id(f.virtual_block_weight))
