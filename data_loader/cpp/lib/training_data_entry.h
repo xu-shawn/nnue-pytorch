@@ -102,6 +102,21 @@ namespace binpack {
            return d;
         }
 
+        // Calibrated WLD consistency probability using the target curve (out_offset, out_scaling),
+        // normalized by max(w, l, d) so the most likely outcome is kept with probability 1.0
+        // while still rejecting score/result reversals.
+        double score_result_prob_calibrated(double out_offset, double out_scaling) const {
+           double s = static_cast<double>(score);
+           double ew = std::clamp((out_offset - s) / out_scaling, -60.0, 60.0);
+           double el = std::clamp((out_offset + s) / out_scaling, -60.0, 60.0);
+           double w = 1.0 / (1.0 + std::exp(ew));
+           double l = 1.0 / (1.0 + std::exp(el));
+           double d = std::max(0.0, 1.0 - w - l);
+           double mx = std::max(w, std::max(l, d));
+           double p = (result > 0) ? w : (result < 0) ? l : d;
+           return mx > 0.0 ? std::clamp(p / mx, 0.0, 1.0) : 1.0;
+        }
+
         [[nodiscard]] bool isInCheck() const
         {
             return pos.isCheck();

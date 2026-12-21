@@ -53,6 +53,10 @@ class DataloaderSkipConfig:
     """Positions whose |score| is at least this are kept with probability `decided_accept`. 0 = disabled."""
     decided_accept: float = 0.3
     """Acceptance probability for positions at or above `decided_score`."""
+    wld_filter_offset: float = 0.0
+    """Score offset (internal units) for calibrated WLD filtering when wld_filter_scaling > 0."""
+    wld_filter_scaling: float = 0.0
+    """Score scaling (internal units) for calibrated WLD filtering; <= 0 uses the legacy Stockfish 12 model."""
 
 
 @dataclass
@@ -136,6 +140,8 @@ class CDataloaderSkipConfig(ctypes.Structure):
         ("tree_sample_accept", ctypes.c_double),
         ("decided_score", ctypes.c_int),
         ("decided_accept", ctypes.c_double),
+        ("wld_filter_offset", ctypes.c_double),
+        ("wld_filter_scaling", ctypes.c_double),
     ]
 
     def __init__(self, config: DataloaderSkipConfig):
@@ -163,6 +169,8 @@ class CDataloaderSkipConfig(ctypes.Structure):
             tree_sample_accept=config.tree_sample_accept,
             decided_score=config.decided_score,
             decided_accept=config.decided_accept,
+            wld_filter_offset=config.wld_filter_offset,
+            wld_filter_scaling=config.wld_filter_scaling,
         )
 
 

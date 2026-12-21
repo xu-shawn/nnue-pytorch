@@ -16,6 +16,8 @@ struct DataloaderSkipConfig {
     double tree_sample_accept;
     int    decided_score;
     double decided_accept;
+    double wld_filter_offset;
+    double wld_filter_scaling;
 };
 
 struct DataloaderDDPConfig {

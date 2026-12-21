@@ -1073,8 +1073,12 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
         if (config.wld_filtered)
         {
+            double keep_prob = config.wld_filter_scaling > 0.0
+                               ? e.score_result_prob_calibrated(config.wld_filter_offset,
+                                                                config.wld_filter_scaling)
+                               : e.score_result_prob();
             uint64_t wld_skip_threshold =
-              static_cast<uint64_t>((1.0 - e.score_result_prob()) * static_cast<double>(~0ULL));
+              static_cast<uint64_t>((1.0 - keep_prob) * static_cast<double>(~0ULL));
             if (prng() < wld_skip_threshold)
                 return true;
         }

@@ -179,6 +179,21 @@ CliConfig build_config_from_map(const std::map<std::string, std::string>& m) {
                 .ply_y3                  = std::stod(m.at("ply_y3")),
                 .ply_x4                  = std::stod(m.at("ply_x4")),
                 .ply_y4                  = std::stod(m.at("ply_y4")),
+                .tree_sample_accept      = m.count("tree_sample_accept")
+                                             ? std::stod(m.at("tree_sample_accept"))
+                                             : 0.12,
+                .decided_score           = m.count("decided_score")
+                                             ? std::stoi(m.at("decided_score"))
+                                             : 1000,
+                .decided_accept          = m.count("decided_accept")
+                                             ? std::stod(m.at("decided_accept"))
+                                             : 0.3,
+                .wld_filter_offset       = m.count("wld_filter_offset")
+                                             ? std::stod(m.at("wld_filter_offset"))
+                                             : 0.0,
+                .wld_filter_scaling      = m.count("wld_filter_scaling")
+                                             ? std::stod(m.at("wld_filter_scaling"))
+                                             : 0.0,
               },
             .ddp_config = {.rank       = std::stoi(m.at("ddp_config.rank")),
                            .world_size = std::stoi(m.at("ddp_config.world_size"))},
