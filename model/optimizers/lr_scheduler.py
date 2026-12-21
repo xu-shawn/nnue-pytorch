@@ -16,6 +16,9 @@ class LRSchedulerConfig:
     wsd_decay_pct: float = 0.25
     """Fraction of total steps at the end spent decaying in the WSD schedule."""
 
+    wsd_decay_shape: Literal["cosine", "linear", "1-sqrt"] = "cosine"
+    """Decay curve shape during the WSD decay phase ('cosine', 'linear', or '1-sqrt')."""
+
     one_cycle_steps: int = 0
     """Number of steps for the One Cycle LR scheduler. If set to a positive value, One Cycle LR scheduler will be used. If set to 0 or a negative value, StepLR with step_size=1 will be used."""
 
@@ -46,6 +49,7 @@ class WSDScheduler(torch.optim.lr_scheduler.LRScheduler):
         decay_pct: float,
         start_div: float,
         final_div: float,
+        decay_shape: str = "cosine",
         last_epoch: int = -1,
     ):
         self.total_steps = total_steps
@@ -54,6 +58,7 @@ class WSDScheduler(torch.optim.lr_scheduler.LRScheduler):
         self.decay_start = max(self.warmup_steps, total_steps - decay_steps)
         self.start_factor = 1.0 / start_div
         self.min_factor = 1.0 / (start_div * final_div)
+        self.decay_shape = decay_shape
         super().__init__(optimizer, last_epoch=last_epoch)
 
     def _factor(self, step: int) -> float:
@@ -65,9 +70,13 @@ class WSDScheduler(torch.optim.lr_scheduler.LRScheduler):
         if step >= self.total_steps - 1:
             return self.min_factor
         t = (step - self.decay_start) / max(1, self.total_steps - 1 - self.decay_start)
-        return self.min_factor + 0.5 * (1.0 - self.min_factor) * (
-            1.0 + math.cos(math.pi * t)
-        )
+        if self.decay_shape == "linear":
+            frac = 1.0 - t
+        elif self.decay_shape == "1-sqrt":
+            frac = 1.0 - math.sqrt(t)
+        else:
+            frac = 0.5 * (1.0 + math.cos(math.pi * t))
+        return self.min_factor + (1.0 - self.min_factor) * frac
 
     def get_lr(self) -> list[float]:
         factor = self._factor(self.last_epoch)
@@ -94,6 +103,7 @@ def setup_lr_scheduler(
             decay_pct=config.wsd_decay_pct,
             start_div=config.one_cycle_start_div,
             final_div=config.one_cycle_final_div,
+            decay_shape=config.wsd_decay_shape,
         )
         scheduler = {"scheduler": wsd_scheduler, "interval": "step"}
     else:
