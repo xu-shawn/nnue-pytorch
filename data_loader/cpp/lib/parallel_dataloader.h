@@ -397,6 +397,47 @@ namespace binpack
                 m_fileMutexes.push_back(std::make_unique<std::timed_mutex>());
             }
 
+            if (io_config.label_remap_match && io_config.label_remap_match[0] != '\0'
+                && io_config.label_remap_from_scaling > 0 && io_config.label_remap_to_scaling > 0)
+            {
+                for (const auto& path : paths)
+                    m_fileRemap.push_back(path.find(io_config.label_remap_match) != std::string::npos);
+
+                std::cerr << "[Info] Label remap: " << std::count(m_fileRemap.begin(), m_fileRemap.end(), 1) << " of "
+                          << paths.size() << " files match \"" << io_config.label_remap_match << "\", curve ("
+                          << io_config.label_remap_from_offset << ", " << io_config.label_remap_from_scaling << ") -> ("
+                          << io_config.label_remap_to_offset << ", " << io_config.label_remap_to_scaling << ")" << std::endl;
+
+                const auto prob = [](double s, double offset, double scaling) {
+                    const auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+                    return 0.5 * (1.0 + sig((s - offset) / scaling) - sig((-s - offset) / scaling));
+                };
+                m_remapLut.resize(kRemapMaxScore + 1);
+                for (int s = 0; s <= kRemapMaxScore; ++s)
+                {
+                    const double p = prob(s, io_config.label_remap_from_offset, io_config.label_remap_from_scaling);
+                    double x;
+                    if (p > 1.0 - 1e-12)
+                    {
+                        // Saturated: only the first sigmoid matters, so the two curves are related linearly.
+                        x = io_config.label_remap_to_offset
+                          + io_config.label_remap_to_scaling * (s - io_config.label_remap_from_offset)
+                              / io_config.label_remap_from_scaling;
+                    }
+                    else
+                    {
+                        double lo = 0.0, hi = 2.0 * kRemapMaxScore;
+                        for (int it = 0; it < 60; ++it)
+                        {
+                            const double mid = 0.5 * (lo + hi);
+                            (prob(mid, io_config.label_remap_to_offset, io_config.label_remap_to_scaling) < p ? lo : hi) = mid;
+                        }
+                        x = 0.5 * (lo + hi);
+                    }
+                    m_remapLut[s] = static_cast<std::int16_t>(std::clamp<double>(std::round(x), 0.0, kRemapMaxScore));
+                }
+            }
+
             {
                 const long long requested = io_config.shuffle_buffer_entries;
                 m_threadBufferSize =
@@ -658,6 +699,8 @@ namespace binpack
                     if (readNs > kSlowReadWarnNs)
                         warnSlowRead(fileId, readNs);
 
+                    chunk.push_back(m_fileRemap.empty() ? 0 : m_fileRemap[fileId]);
+
                     bool success = m_sharedChunkQueue.put(chunk, [this]() {
                         return this->m_stopFlag.load();
                     });
@@ -683,6 +726,7 @@ namespace binpack
             auto worker = [this]()
             {
                 std::vector<unsigned char> m_chunk{};
+                bool chunkRemap = false;
                 ChunkReader m_chunkReader{};
                 // Small decode scratch; filtered entries are appended to
                 // the shared shuffle window pool in bulk.
@@ -724,21 +768,27 @@ namespace binpack
                     }
                 } workerExit{this};
 
-                bool isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
+                bool isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk, chunkRemap);
 
                 while(!isEnd && !m_stopFlag.load())
                 {
                     const auto e = m_chunkReader.next(m_chunk);
+                    const bool remap = chunkRemap;
                     if (m_counter) ++preskip_count;
 
                     if (!m_chunkReader.hasNext(m_chunk))
                     {
-                        isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk);
+                        isEnd = fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk, chunkRemap);
                     }
 
                     if (!m_skipPredicate || !m_skipPredicate(e))
                     {
                         scratch.emplace_back(e);
+                        if (remap && std::abs(e.score) <= kRemapMaxScore)
+                        {
+                            const std::int16_t r = m_remapLut[std::abs(e.score)];
+                            scratch.back().score = e.score < 0 ? static_cast<std::int16_t>(-r) : r;
+                        }
                         if (m_counter)
                         {
                             keyBuffer.push_back(nnue::hash::hash(e.pos));
@@ -971,7 +1021,7 @@ namespace binpack
 
         thread_safe_types::ThreadLocalRegistry<LocalBuffer> m_bufferRegistry;
 
-        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, std::vector<unsigned char>& m_chunk)
+        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, std::vector<unsigned char>& m_chunk, bool& chunkRemap)
         {
             if (!m_chunkReader.hasNext(m_chunk))
             {
@@ -1000,6 +1050,9 @@ namespace binpack
 
                 if (success)
                 {
+                    // The reader appended the file's label-remap flag as the last byte.
+                    chunkRemap = m_chunk.back() != 0;
+                    m_chunk.pop_back();
                     m_chunkReader = ChunkReader{};
                     return false;
                 }
@@ -1147,6 +1200,12 @@ namespace binpack
             }
             return delays;
         }
+
+        // Per-file label curve (DataloaderIOConfig::label_remap_*): flag per file, |score| -> remapped |score|.
+        // Tablebase mate scores (above this bound) are left alone.
+        static constexpr int kRemapMaxScore = 31754;
+        std::vector<unsigned char> m_fileRemap;
+        std::vector<std::int16_t> m_remapLut;
 
         // Shared Raw Chunk Queue
         thread_safe_types::ThreadSafeRingBuffer<FileChunk, sharedChunkQueueCapacity> m_sharedChunkQueue;

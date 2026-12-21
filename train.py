@@ -363,6 +363,11 @@ def main():
     else:
         device = torch.device("cpu")
 
+    io_config = args.dataloader_io_config
+    if io_config.label_remap_match and io_config.label_remap_to_scaling <= 0:
+        io_config.label_remap_to_offset = args.nnue_config.loss_params.out_offset
+        io_config.label_remap_to_scaling = args.nnue_config.loss_params.out_scaling
+
     train, val = make_data_loaders(
         train_datasets,
         val_datasets,

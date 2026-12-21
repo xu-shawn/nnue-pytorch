@@ -81,17 +81,38 @@ class DataloaderIOConfig:
     per decode worker, so this no longer dominates host memory. Smaller
     values trade mixing depth for memory. <= 0 selects the default."""
 
+    label_remap_match: str = ""
+    """Per-file label curve: scores of files whose path contains this text are
+    remapped after filtering, so that the curve label_remap_to_* gives them the
+    target the curve label_remap_from_* would give. label_remap_to_* defaults to
+    the run's out-offset / out-scaling. Empty = off."""
+
+    label_remap_from_offset: float = 0.0
+    label_remap_from_scaling: float = 0.0
+    label_remap_to_offset: float = 0.0
+    label_remap_to_scaling: float = 0.0
+
 
 class CDataloaderIOConfig(ctypes.Structure):
     _fields_ = [
         ("balance_window_mb", ctypes.c_int),
         ("shuffle_buffer_entries", ctypes.c_int),
+        ("label_remap_match", ctypes.c_char_p),
+        ("label_remap_from_offset", ctypes.c_double),
+        ("label_remap_from_scaling", ctypes.c_double),
+        ("label_remap_to_offset", ctypes.c_double),
+        ("label_remap_to_scaling", ctypes.c_double),
     ]
 
     def __init__(self, config: DataloaderIOConfig):
         super().__init__(
             balance_window_mb=config.balance_window_mb,
             shuffle_buffer_entries=config.shuffle_buffer_entries,
+            label_remap_match=config.label_remap_match.encode(),
+            label_remap_from_offset=config.label_remap_from_offset,
+            label_remap_from_scaling=config.label_remap_from_scaling,
+            label_remap_to_offset=config.label_remap_to_offset,
+            label_remap_to_scaling=config.label_remap_to_scaling,
         )
 
 

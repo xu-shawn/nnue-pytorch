@@ -34,6 +34,12 @@ struct DataloaderIOConfig {
     int balance_window_mb;  // sliding window (MiB) for read balancing; <= 0 selects the default
     int
       shuffle_buffer_entries;  // per-worker decode+shuffle buffer (entries); <= 0 selects the default
+    // Per-file label curve: scores of files whose path contains label_remap_match are remapped after filtering,
+    // so that the curve (to_offset, to_scaling) gives them the target the curve (from_offset, from_scaling)
+    // would give. nullptr or "" = off.
+    const char* label_remap_match;
+    double      label_remap_from_offset, label_remap_from_scaling;
+    double      label_remap_to_offset, label_remap_to_scaling;
 };
 
 struct DataloaderFileStats {
