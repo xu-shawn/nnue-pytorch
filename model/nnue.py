@@ -143,6 +143,7 @@ class NNUE(nn.Module):
         virtual_ft_wd = optimizer_config.virtual_ft_weight_decay
         dense_wd = optimizer_config.dense_weight_decay
         factorized_wd = optimizer_config.factorized_weight_decay
+        ls_fac_lr_mult = optimizer_config.ls_factor_lr_mult
 
         train_params = [
             # Feature Transformer
@@ -168,12 +169,12 @@ class NNUE(nn.Module):
             # Dense Layer Stacks
             {
                 "params": [self.model.layer_stacks.l1.factorized_linear.weight],
-                "lr": LRs[2],
+                "lr": LRs[2] * ls_fac_lr_mult,
                 "weight_decay": factorized_wd,
             },
             {
                 "params": [self.model.layer_stacks.l1.factorized_linear.bias],
-                "lr": LRs[3],
+                "lr": LRs[3] * ls_fac_lr_mult,
                 "weight_decay": 0.0,
             },
             {
@@ -213,9 +214,15 @@ class NNUE(nn.Module):
         gfb = self.model.layer_stacks.group_factor_params(biases=True)
         if gfw:
             train_params.append(
-                {"params": gfw, "lr": LRs[2], "weight_decay": factorized_wd}
+                {
+                    "params": gfw,
+                    "lr": LRs[2] * ls_fac_lr_mult,
+                    "weight_decay": factorized_wd,
+                }
             )
-            train_params.append({"params": gfb, "lr": LRs[3], "weight_decay": 0.0})
+            train_params.append(
+                {"params": gfb, "lr": LRs[3] * ls_fac_lr_mult, "weight_decay": 0.0}
+            )
 
         bucket_mult = optimizer_config.ft_bucket_lr_mult
         threat_mult = optimizer_config.threat_lr_mult

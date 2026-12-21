@@ -57,10 +57,13 @@ class NNUEModel(nn.Module):
             for p in group["params"]:
                 if "min_weight" in group or "max_weight" in group:
                     p_data_fp32 = p.data
-                    min_weight = group["min_weight"]
-                    max_weight = group["max_weight"]
+                    raw_min = group.get("min_weight")
+                    raw_max = group.get("max_weight")
+                    min_weight = raw_min
+                    max_weight = raw_max
                     if "virtual_params" in group:
                         virtual_params = group["virtual_params"]
+                        virtual_params.data.clamp_(min=raw_min, max=raw_max)
                         xs = p_data_fp32.shape[0] // virtual_params.shape[0]
                         ys = p_data_fp32.shape[1] // virtual_params.shape[1]
                         expanded_virtual_layer = virtual_params.repeat(xs, ys)
@@ -75,7 +78,10 @@ class NNUEModel(nn.Module):
                                 - expanded_virtual_layer
                             )
                     if "stacked_layer" in group:
-                        ge = group["stacked_layer"].group_expansion()
+                        stacked_layer = group["stacked_layer"]
+                        for fw in stacked_layer.group_factor_w:
+                            fw.data.clamp_(min=raw_min, max=raw_max)
+                        ge = stacked_layer.group_expansion()
                         if ge is not None:
                             gw = ge[0].detach()
                             if not torch.is_tensor(min_weight):

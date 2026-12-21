@@ -44,6 +44,9 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     hier_virtual_lr_mult: float = 0.15
     """Learning-rate multiplier for hierarchical virtual factor tables (--ft-hier-factors)."""
 
+    ls_factor_lr_mult: float = 1.0
+    """Learning-rate multiplier for LayerStacks factorized_linear and --ls-factors group factor tables."""
+
     def get_optimizer_wrapper(self):
         optimizer_name = self.optimizer_name.lower().strip()
         wrapper_factory = OPTIMIZER_WRAPPERS.get(optimizer_name)

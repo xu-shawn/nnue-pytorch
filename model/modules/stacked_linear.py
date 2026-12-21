@@ -44,15 +44,19 @@ class StackedLinear(nn.Module):
     def set_group_factors(self, maps: list[torch.Tensor]) -> None:
         """maps[f][stack] = group id of the stack under factor f (zero-initialised tables)."""
         for m in maps:
-            g = int(m.max()) + 1
+            m_long = m.clone().long()
+            g = int(m_long.max()) + 1
+            counts = torch.bincount(m_long, minlength=g)
+            # Singleton groups (only 1 live stack) are redundant with leaf linear.weight; mask them to 0.
+            active = (counts > 1).float()
+            idx = len(self.group_maps)
             self.group_factor_w.append(
                 nn.Parameter(torch.zeros(g * self.out_features, self.in_features))
             )
             self.group_factor_b.append(nn.Parameter(torch.zeros(g * self.out_features)))
-            self.register_buffer(
-                f"group_map_{len(self.group_maps)}", m.clone().long(), persistent=False
-            )
-            self.group_maps.append(m.clone().long())
+            self.register_buffer(f"group_map_{idx}", m_long, persistent=False)
+            self.register_buffer(f"group_active_{idx}", active, persistent=False)
+            self.group_maps.append(m_long)
 
     @torch.no_grad()
     def keep_first_stacks(self, count: int) -> None:
@@ -82,10 +86,15 @@ class StackedLinear(nn.Module):
         b = 0
         for f, (fw, fb) in enumerate(zip(self.group_factor_w, self.group_factor_b)):
             m = getattr(self, f"group_map_{f}").to(fw.device)
-            w = w + fw.view(-1, self.out_features, self.in_features)[m].reshape(
+            active = getattr(self, f"group_active_{f}").to(
+                device=fw.device, dtype=fw.dtype
+            )
+            fw_masked = fw.view(-1, self.out_features, self.in_features) * active[:, None, None]
+            fb_masked = fb.view(-1, self.out_features) * active.to(fb.dtype)[:, None]
+            w = w + fw_masked[m].reshape(
                 self.count * self.out_features, self.in_features
             )
-            b = b + fb.view(-1, self.out_features)[m].reshape(
+            b = b + fb_masked[m].reshape(
                 self.count * self.out_features
             )
         return w, b
