@@ -294,6 +294,19 @@ class NNUE(nn.Module):
                     }
                 )
 
+        ft_eq_wd = optimizer_config.ft_equalize_wd
+        if ft_eq_wd > 0.0:
+            ft_param_ids = {id(p) for p in self.model.input.parameters()}
+            base_lr = max(LRs[0], 1e-12)
+            for g in train_params:
+                if (
+                    g["params"]
+                    and g["weight_decay"] > 0.0
+                    and all(id(p) in ft_param_ids for p in g["params"])
+                ):
+                    lr_mult = max(g["lr"] / base_lr, 1e-3)
+                    g["weight_decay"] = min(1.0, ft_eq_wd / lr_mult)
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 

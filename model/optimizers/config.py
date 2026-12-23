@@ -44,6 +44,9 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     hier_virtual_lr_mult: float = 0.15
     """Learning-rate multiplier for hierarchical virtual factor tables (--ft-hier-factors)."""
 
+    ft_equalize_wd: float = 0.0
+    """If > 0, equalize effective AdamW decay (lr_mult * weight_decay = ft_equalize_wd, capped at 1.0) across all decayed FT weight groups."""
+
     def get_optimizer_wrapper(self):
         optimizer_name = self.optimizer_name.lower().strip()
         wrapper_factory = OPTIMIZER_WRAPPERS.get(optimizer_name)
