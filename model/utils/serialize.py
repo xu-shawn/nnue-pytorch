@@ -145,6 +145,15 @@ class NNUEWriter:
                 model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
             )
 
+        # 3. Late heads (l2 and output layers), if the model has them
+        late = getattr(model, "layer_stacks_late", None)
+        if late is not None:
+            for bucket, (_, l2, output) in enumerate(late.get_coalesced_layer_stacks()):
+                self.write_fc_layer(model, l2, late.l2.layer_key, f"late {bucket}")
+                self.write_fc_layer(
+                    model, output, late.output.layer_key, f"late {bucket}"
+                )
+
     @property
     def buf(self) -> bytearray:
         """The default exporter's in-memory buffer (kept for compatibility)."""
@@ -314,6 +323,18 @@ class NNUEReader:
                     l_b_slices[layer_idx][b],
                     layers[layer_idx].layer_key,
                 )
+
+        if config.late_head:
+            late = self.model.layer_stacks_late
+            for b in range(num_ls_buckets):
+                for layer in (late.l2, late.output):
+                    self.read_fc_layer(
+                        torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)[b],
+                        torch.chunk(layer.linear.bias.data, num_ls_buckets, dim=0)[b],
+                        layer.layer_key,
+                    )
+        elif self.f.read(1):
+            raise ValueError("The net has a late head: pass --late-head.")
 
     def read_header(self) -> int:
         self.read_int32(VERSION)  # version
