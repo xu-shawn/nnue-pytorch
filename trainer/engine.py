@@ -216,6 +216,9 @@ class SimpleTrainer:
                 layer_stack_indices,
                 self.model.config.use_fake_act_quantization and quantize,
                 self.model.config.use_fake_weight_quantization and quantize,
+                late=torch.ones_like(_outcome, dtype=torch.bool)
+                if self.model.config.model_config.late_head
+                else None,
             )
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
                 scorenet, batch, self.global_step
