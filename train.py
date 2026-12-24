@@ -290,6 +290,10 @@ def main():
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
+        if args.nnue_config.model_config.late_head and not hasattr(
+            nnue.model, "layer_stacks_late"
+        ):
+            nnue.model.enable_late_head()
 
     input_feature_name = nnue.model.input_feature_name
     ls_keys = nnue.model.ls_keys

@@ -40,3 +40,6 @@ class LayerStacksConfig:
     checkpoint or a net)."""
     ft_hier_factors: Annotated[bool, tyro.conf.arg(name="ft-hier-factors")] = False
     """Enable hierarchical virtual factorizers on K32H3 (global+king+block), FullThreats (from+to+rel), and PP3Wide (file-invariant). Coalesced into standard weights at export."""
+    late_head: Annotated[bool, tyro.conf.arg(name="late-head")] = False
+    """A second head (its own l2 and output layers on the shared l1) for positions reached by a late move. It starts
+    as a copy of the first head and is the only part that is trained; the net stores it after the layer stacks."""
