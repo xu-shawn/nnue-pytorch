@@ -179,6 +179,8 @@ CliConfig build_config_from_map(const std::map<std::string, std::string>& m) {
                 .ply_y3                  = std::stod(m.at("ply_y3")),
                 .ply_x4                  = std::stod(m.at("ply_x4")),
                 .ply_y4                  = std::stod(m.at("ply_y4")),
+                .tree_sample_accept =
+                  m.count("tree_sample_accept") ? std::stod(m.at("tree_sample_accept")) : 1.0,
               },
             .ddp_config = {.rank       = std::stoi(m.at("ddp_config.rank")),
                            .world_size = std::stoi(m.at("ddp_config.world_size"))},
