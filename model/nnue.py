@@ -332,6 +332,32 @@ class NNUE(nn.Module):
                     }
                 )
 
+        late = getattr(self.model, "layer_stacks_late", None)
+        if late is not None:
+            # Only the late head's own parameters are trained, each at the learning
+            # rate of its twin in the first head; everything else keeps a zero rate.
+            twin = dict(late.named_parameters())
+            twin_of = {
+                id(p): twin[n] for n, p in self.model.layer_stacks.named_parameters()
+            }
+            own = []
+            for g in train_params:
+                params = [
+                    twin_of[id(p)]
+                    for p in g["params"]
+                    if id(p) in twin_of and twin_of[id(p)] is not p
+                ]
+                if params:
+                    own.append(
+                        {
+                            "params": params,
+                            "lr": g["lr"],
+                            "weight_decay": g["weight_decay"],
+                        }
+                    )
+                g["lr"] = 0.0
+            train_params += own
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 
@@ -462,7 +488,7 @@ class NNUE(nn.Module):
         _ = current_epoch
         if global_step in (0, 10, 50, 100, 500, 1000, 5000):
             with torch.no_grad():
-                sk = torch.floor(batch[4].detach() / 10.0).long()
+                sk = torch.floor(batch[4].detach() % 100.0 / 10.0).long()
                 n = max(int(sk.numel()), 1)
                 pcts = {k: round(float((sk == k).sum().item()) * 100.0 / n, 2) for k in range(5)}
                 print(f"[source_kind] step={global_step} n={n} pcts={pcts}", flush=True)
@@ -523,6 +549,7 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
+        late = _outcome >= 100.0 if self.config.model_config.late_head else None
         nnz_pen = float(getattr(self.config, "nnz_sparse_penalty", 0.0))
         if nnz_pen > 0.0 and self.training:
             scorenet, blk_max_mean = self.model(
@@ -534,6 +561,7 @@ class NNUE(nn.Module):
                 self.config.use_fake_act_quantization and quantize,
                 self.config.use_fake_weight_quantization and quantize,
                 return_blk_max=True,
+                late=late,
             )
             loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
             return loss + nnz_pen * blk_max_mean
@@ -546,6 +574,7 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            late=late,
         )
         return self.compute_loss_with_scorenet(scorenet, batch, current_step)
 
@@ -562,6 +591,8 @@ class NNUE(nn.Module):
             *_rest,
         ) = batch
 
+        # Late-move tree samples are marked by 100 added to the outcome.
+        outcome = outcome - 100.0 * (outcome >= 100.0)
         scorenet = scorenet * self.model.quantization.nnue2score
 
         actual_lambda = self.lambda_scheduler(

@@ -14,7 +14,9 @@ using namespace binpack;
 using namespace chess;
 
 // Ply that marks search-tree samples: standalone positions without a game.
-static constexpr int TREE_SAMPLE_PLY = 9999;
+// Search-tree samples have ply 9999, or 9000 + 8 * class + flags when the sampler recorded the move
+// that led to the position (class 2 to 4: the second or a later move of the parent's move loop).
+static constexpr int TREE_SAMPLE_PLY = 9000;
 
 // ---------------------------------------------------------
 // Internal extractors and threat arrays
@@ -694,8 +696,12 @@ void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
     // Encode source_kind in tens digit (0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE).
-    const float base_outcome = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    const float base_outcome = e.ply >= TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
     outcome[i]               = base_outcome + 10.0f * static_cast<float>(e.source_kind);
+    // Late-move tree samples add 100: the late head is trained on them.
+    const int tree_class = (e.ply - TREE_SAMPLE_PLY) / 8;
+    if (e.ply >= TREE_SAMPLE_PLY && tree_class >= 2 && tree_class <= 4)
+        outcome[i] += 100.0f;
     // The C4 run set HG2_LTC_LEGACY_CP=1 (LTC scores stay UCI centipawns). That is the
     // default here, so a recipe needs no environment variable; HG2_LTC_MATINV_CP=1
     // selects the material-inverted conversion instead.
@@ -1098,7 +1104,7 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         static thread_local double pc_history_passed[33]   = {0};
         static thread_local double pc_history_passed_total = 0;
 
-        if (e.ply == TREE_SAMPLE_PLY)
+        if (e.ply >= TREE_SAMPLE_PLY)
         {
             if (e.score == VALUE_NONE)
                 return true;

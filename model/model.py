@@ -1,3 +1,6 @@
+import copy
+import types
+
 import torch
 from torch import nn
 
@@ -43,6 +46,9 @@ class NNUEModel(nn.Module):
         self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
 
         self.input.init_weights()
+
+        if config.late_head:
+            self.enable_late_head()
 
     @torch.no_grad()
     def clip_weights(self, include_input):
@@ -95,6 +101,17 @@ class NNUEModel(nn.Module):
         self.input.zero_virtual_weights()
         self.layer_stacks.zero_virtual_weights()
 
+    def enable_late_head(self) -> None:
+        """Adds the late head: a copy of the l2 and output layers, on the shared l1."""
+        self.layer_stacks_late = copy.deepcopy(
+            self.layer_stacks, memo={id(self.quantization): self.quantization}
+        )
+        self.layer_stacks_late.l1 = self.layer_stacks.l1
+        shim = types.SimpleNamespace(layer_stacks=self.layer_stacks_late)
+        self.weight_clipping = list(
+            self.weight_clipping
+        ) + self.quantization.generate_weight_clipping_config(shim)
+
     def forward_ft(
         self,
         us: torch.Tensor,
@@ -123,6 +140,7 @@ class NNUEModel(nn.Module):
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
         return_blk_max: bool = False,
+        late: torch.Tensor | None = None,
     ):
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
@@ -141,6 +159,11 @@ class NNUEModel(nn.Module):
         x = self.layer_stacks(
             l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
         )
+        if late is not None:
+            x_late = self.layer_stacks_late(
+                l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+            )
+            x = torch.where(late.view(-1, 1), x_late, x)
         if return_blk_max:
             return x, blk_max_mean
         return x
