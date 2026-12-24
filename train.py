@@ -1,7 +1,9 @@
 import os
+import pickle
 import random
 import signal
 import sys
+import types
 import warnings
 
 import numpy as np
@@ -135,6 +137,48 @@ def _normalize_optimizer_and_schedulers(optimizer_and_schedulers):
         normalized_schedulers.append(sch)
 
     return optimizer, normalized_schedulers
+
+
+def load_weights(args, max_epoch: int) -> M.NNUE:
+    """A model built by this version of the trainer with the weights of a .pt that
+    another version saved. Names the other version has and this one lacks are skipped."""
+
+    class Missing:
+        pass
+
+    class Unpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            try:
+                return super().find_class(module, name)
+            except (AttributeError, ModuleNotFoundError):
+                return Missing
+
+    tolerant = types.ModuleType("tolerant_pickle")
+    tolerant.__dict__.update(vars(pickle))
+    tolerant.Unpickler = Unpickler
+    state = torch.load(
+        args.resume_from_model,
+        weights_only=False,
+        map_location="cpu",
+        pickle_module=tolerant,
+    ).state_dict()
+
+    mc = args.nnue_config.model_config
+    mc.ls_remap_table = table_from_state_dict(state) or mc.ls_remap_table
+    late_head, mc.late_head = mc.late_head, False
+    nnue = M.NNUE(
+        config=args.nnue_config,
+        max_epoch=max_epoch,
+        num_batches_per_epoch=args.num_batches_per_epoch,
+        param_index=args.dataloader_config.param_index,
+    )
+    mc.late_head = late_head
+    own = nnue.state_dict()
+    missing = [k for k in own if k not in state]
+    if missing:
+        raise RuntimeError(f"The model to be resumed lacks {missing[:5]}")
+    nnue.load_state_dict({k: state[k] for k in own})
+    return nnue
 
 
 def prepare_stack_table(args) -> None:
@@ -279,11 +323,14 @@ def main():
             nnue = torch.load(
                 args.resume_from_model, weights_only=False, map_location="cpu"
             )
-            nnue.train()
+        except AttributeError:
+            # Saved by another version of the trainer: take its weights only.
+            nnue = load_weights(args, max_epoch)
         except ModuleNotFoundError as e:
             raise RuntimeError(
                 f"Could not load checkpoint: {e}. The model to be resumed was probably saved with a different version of the code."
             )
+        nnue.train()
         # we can set the following here just like that because when resuming
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
