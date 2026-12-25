@@ -914,7 +914,7 @@ FenBatch* FenBatchStream::next() {
 std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkipConfig config) {
     if (!config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
         && config.early_fen_skipping < 0 && config.soft_early_fen_skipping <= 0
-        && config.decided_score <= 0 && !config.tree_pc_filter)
+        && config.decided_score <= 0 && !config.tree_pc_filter && !config.tree_eval_filter)
     {
         return nullptr;
     }
@@ -1038,13 +1038,25 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         static thread_local double pc_history_passed[33]   = {0};
         static thread_local double pc_history_passed_total = 0;
 
+        // Cells of the eval filter for tree samples: piece count x score band of the side to move.
+        static constexpr int SCORE_BANDS = 11;
+        static constexpr int CELLS       = 33 * SCORE_BANDS;
+        auto                 cell_of     = [](int pc, int score) {
+            static constexpr int bounds[5] = {50, 150, 300, 550, 1000};
+            int                  band      = 0;
+            while (band < 5 && std::abs(score) >= bounds[band])
+                ++band;
+            return pc * SCORE_BANDS + (score < 0 ? 5 - band : 5 + band);
+        };
+        static thread_local double cell_history_passed[CELLS] = {0};
+
         if (e.ply == TREE_SAMPLE_PLY)
         {
             if (e.score == VALUE_NONE)
                 return true;
 
             auto& tree_prng = rng::get_thread_local_rng();
-            if (!config.tree_pc_filter)
+            if (!config.tree_pc_filter && !config.tree_eval_filter)
                 return tree_prng() < tree_sample_skip_threshold;
 
             // Piece Count Filter for tree samples: their own arrival history and the mix of
@@ -1064,6 +1076,66 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             tree_step_count++;
 
             const double tree_accept = std::clamp(config.tree_sample_accept, 0.0, 1.0);
+
+            // Eval Filter for tree samples: the same scheme over (piece count, score band)
+            // cells, so that they get the joint mix of the accepted game positions. Until
+            // enough of those are seen the piece-count filter below is used.
+            if (config.tree_eval_filter && pc_history_passed_total >= 100000.0)
+            {
+                static thread_local double   cell_scale              = 0.0;
+                static thread_local double   tree_cell_history[CELLS] = {0};
+                static thread_local double   tree_cell_history_total = 0;
+                static thread_local uint64_t cell_step_count         = 0;
+
+                const int cell = cell_of(tree_pc, e.score);
+                tree_cell_history[cell] += 1.0;
+                tree_cell_history_total += 1.0;
+                cell_step_count++;
+
+                auto cell_target = [&](int i) {
+                    return cell_history_passed[i] / pc_history_passed_total;
+                };
+
+                if (cell_step_count == 100 || cell_step_count == 500 || cell_step_count == 1000
+                    || cell_step_count == 2500 || cell_step_count == 5000
+                    || (cell_step_count > 5000 && cell_step_count % 10000 == 0))
+                {
+                    // accept(cell) = min(1, scale * target share / arrival share)
+                    auto accepted_share = [&](double scale) {
+                        double sum = 0.0;
+                        for (int i = 0; i < CELLS; ++i)
+                            sum += std::min(tree_cell_history[i],
+                                            scale * tree_cell_history_total * cell_target(i));
+                        return sum / tree_cell_history_total;
+                    };
+
+                    double lo = 0.0, hi = 1.0;
+                    while (accepted_share(hi) < tree_accept && hi < 1e6)
+                        hi *= 2.0;
+                    for (int i = 0; i < 50; ++i)
+                    {
+                        const double mid = 0.5 * (lo + hi);
+                        (accepted_share(mid) < tree_accept ? lo : hi) = mid;
+                    }
+                    cell_scale = hi;
+
+                    if (cell_step_count >= 100000 && cell_step_count % 100000 == 0)
+                    {
+                        for (int i = 0; i < CELLS; ++i)
+                            tree_cell_history[i] *= 0.5;
+                        tree_cell_history_total *= 0.5;
+                    }
+                }
+
+                double cell_accept_prob = tree_accept;
+                if (cell_scale > 0.0)
+                    cell_accept_prob = cell_scale * tree_cell_history_total * cell_target(cell)
+                                     / tree_cell_history[cell];
+                cell_accept_prob = std::clamp(cell_accept_prob, 0.0, 1.0);
+
+                return tree_prng() < static_cast<uint64_t>((1.0 - cell_accept_prob)
+                                                           * static_cast<double>(~0ULL));
+            }
 
             const bool use_game_mix = pc_history_passed_total >= 10000.0;
             auto       tree_target  = [&](int i) {
@@ -1248,6 +1320,7 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
         pc_history_passed[pc] += 1.0;
         pc_history_passed_total += 1.0;
+        cell_history_passed[cell_of(pc, e.score)] += 1.0;
 
         return false;
     };
