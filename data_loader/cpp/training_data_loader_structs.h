@@ -17,6 +17,7 @@ struct DataloaderSkipConfig {
     int    decided_score;
     double decided_accept;
     bool   tree_pc_filter;
+    bool   tree_eval_filter;
 };
 
 struct DataloaderDDPConfig {
