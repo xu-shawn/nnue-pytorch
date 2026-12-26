@@ -216,7 +216,7 @@ class SimpleTrainer:
                 layer_stack_indices,
                 self.model.config.use_fake_act_quantization and quantize,
                 self.model.config.use_fake_weight_quantization and quantize,
-                late=_outcome % 10.0 == 2.0
+                late=_outcome >= 100.0
                 if self.model.config.model_config.late_head
                 else None,
             )

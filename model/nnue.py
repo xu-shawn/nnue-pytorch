@@ -484,8 +484,8 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
-        # Search-tree samples (outcome 2) train the late head.
-        late = _outcome % 10.0 == 2.0 if self.config.model_config.late_head else None
+        # Late-move search-tree samples (100 added to the outcome) train the late head.
+        late = _outcome >= 100.0 if self.config.model_config.late_head else None
         scorenet = self.model(
             us,
             them,
@@ -511,6 +511,8 @@ class NNUE(nn.Module):
             *_rest,
         ) = batch
 
+        # Late-move tree samples are marked by 100 added to the outcome.
+        outcome = outcome - 100.0 * (outcome >= 100.0)
         scorenet = scorenet * self.model.quantization.nnue2score
 
         actual_lambda = self.lambda_scheduler(
