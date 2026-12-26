@@ -108,6 +108,10 @@ class LossParams:
     """exponent of the power law used for the mean error"""
     qp_asymmetry: float = 0.22866886710086187
     """Adjust loss if q (prediction) > p (reference)"""
+    leela96_loss_weight: float = 1.0
+    """Loss weight of the rows from leela96 files."""
+    bt6_game_loss_weight: float = 1.0
+    """Loss weight of the BT6-labelled game rows (search-tree samples excluded)."""
     w1: float = 0.0
     """weight boost parameter 1 (default=0.0)"""
     w2: float = 0.5

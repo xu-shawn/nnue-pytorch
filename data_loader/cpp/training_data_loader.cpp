@@ -693,7 +693,7 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    // Encode source_kind in tens digit (0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE).
+    // Encode source_kind in tens digit (0=BT4, 1=BT6, 2=LTC_UCI_CP, 3=TB_DTM, 4=SF_RAW_NNUE, 5=BT4 leela96).
     const float base_outcome = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
     outcome[i]               = base_outcome + 10.0f * static_cast<float>(e.source_kind);
     // The C4 run set HG2_LTC_LEGACY_CP=1 (LTC scores stay UCI centipawns). That is the

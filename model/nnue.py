@@ -56,9 +56,18 @@ def _double_sigmoid(x: Tensor, offset: float, scaling: float) -> Tensor:
 @torch.no_grad()
 def compute_target_pf_and_outcome(
     score: Tensor, outcome: Tensor, loss_params
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor]:
     source_kind = torch.floor(outcome / 10.0)
     raw_outcome = outcome - 10.0 * source_kind
+    # Source 5 marks leela96 files: BT4 labels with their own loss weight.
+    leela96 = source_kind == 5.0
+    source_kind = source_kind - 5.0 * leela96
+    bt6_game = (source_kind == 1.0) & (raw_outcome <= 1.5)
+    row_weight = (
+        1.0
+        + (loss_params.leela96_loss_weight - 1.0) * leela96
+        + (loss_params.bt6_game_loss_weight - 1.0) * bt6_game
+    )
 
     remapped = remap_tablebase_score(
         score,
@@ -93,10 +102,12 @@ def compute_target_pf_and_outcome(
     else:
         pf = _double_sigmoid(remapped, loss_params.out_offset, loss_params.out_scaling)
 
-    return pf, raw_outcome
+    return pf, raw_outcome, row_weight
 
 
-def calculate_sf_loss_from_pf(scorenet, pf, raw_outcome, loss_params, actual_lambda):
+def calculate_sf_loss_from_pf(
+    scorenet, pf, raw_outcome, loss_params, actual_lambda, row_weight=None
+):
     q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
     qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
     qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
@@ -111,14 +122,20 @@ def calculate_sf_loss_from_pf(scorenet, pf, raw_outcome, loss_params, actual_lam
     weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
         (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
     )
+    if row_weight is not None:
+        weights = weights * row_weight
     loss = (loss * weights).sum() / weights.sum()
 
     return loss
 
 
 def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
-    pf, raw_outcome = compute_target_pf_and_outcome(score, outcome, loss_params)
-    return calculate_sf_loss_from_pf(scorenet, pf, raw_outcome, loss_params, actual_lambda)
+    pf, raw_outcome, row_weight = compute_target_pf_and_outcome(
+        score, outcome, loss_params
+    )
+    return calculate_sf_loss_from_pf(
+        scorenet, pf, raw_outcome, loss_params, actual_lambda, row_weight
+    )
 
 
 class NNUE(nn.Module):
@@ -466,7 +483,7 @@ class NNUE(nn.Module):
             with torch.no_grad():
                 sk = torch.floor(batch[4].detach() / 10.0).long()
                 n = max(int(sk.numel()), 1)
-                pcts = {k: round(float((sk == k).sum().item()) * 100.0 / n, 2) for k in range(5)}
+                pcts = {k: round(float((sk == k).sum().item()) * 100.0 / n, 2) for k in range(6)}
                 print(f"[source_kind] step={global_step} n={n} pcts={pcts}", flush=True)
         loss = self.compute_loss(batch, global_step)
         self.loss_metrics["train_loss_epoch"].update(loss)
@@ -584,7 +601,7 @@ class NNUE(nn.Module):
 
         self.current_lambda = actual_lambda.detach()
 
-        pf, raw_outcome = compute_target_pf_and_outcome(
+        pf, raw_outcome, row_weight = compute_target_pf_and_outcome(
             score, outcome, self.config.loss_params
         )
 
@@ -605,7 +622,12 @@ class NNUE(nn.Module):
                 pf = (1.0 - blend) * pf + blend * pf_teacher
 
         sf_loss = self._sf_loss_fn(
-            scorenet, pf, raw_outcome, self.config.loss_params, actual_lambda
+            scorenet,
+            pf,
+            raw_outcome,
+            self.config.loss_params,
+            actual_lambda,
+            row_weight,
         )
 
         return sf_loss

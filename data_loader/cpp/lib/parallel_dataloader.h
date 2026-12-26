@@ -379,6 +379,8 @@ namespace binpack
                 return 2;
             if (path.find("tb5dtm") != std::string::npos || path.find("tb6dtm") != std::string::npos)
                 return 3;
+            if (path.find("leela96") != std::string::npos)
+                return 5;
             return 0;
         }
 
