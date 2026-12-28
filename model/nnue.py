@@ -138,6 +138,7 @@ class NNUE(nn.Module):
         self.optimizer_wrapper = optimizer_config.get_optimizer_wrapper()
 
         LRs = [optimizer_config.lr] * 10
+        LRs[2:] = [lr * optimizer_config.ls_lr_mult for lr in LRs[2:]]
 
         ft_wd = optimizer_config.ft_weight_decay
         virtual_ft_wd = optimizer_config.virtual_ft_weight_decay
