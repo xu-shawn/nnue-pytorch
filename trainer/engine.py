@@ -216,14 +216,19 @@ class SimpleTrainer:
                 layer_stack_indices,
                 self.model.config.use_fake_act_quantization and quantize,
                 self.model.config.use_fake_weight_quantization and quantize,
+                self.model.config.ft_chunk_l0 > 0.0,
             )
+            penalty = 0.0
+            if self.model.config.ft_chunk_l0 > 0.0:
+                scorenet, chunk_l0 = scorenet
+                penalty = self.model.config.ft_chunk_l0 * chunk_l0
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
                 scorenet, batch, self.global_step
             )
             _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
                 loss.detach()
             )
-            outputs = {"loss": loss, "train_loss": loss.detach()}
+            outputs = {"loss": loss + penalty, "train_loss": loss.detach()}
         else:
             outputs = self.model.train_step(batch, self.current_epoch, self.global_step)
         return outputs

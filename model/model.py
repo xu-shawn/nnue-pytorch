@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import nn
 
@@ -122,7 +124,10 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_chunk_l0: bool = False,
     ):
+        """With ``return_chunk_l0`` also returns the smooth share of nonzero 4-output chunks. It is an output
+        of the forward so that a penalty on it reaches the weights under DDP too."""
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
         l0_ = self.forward_ft(
@@ -136,5 +141,7 @@ class NNUEModel(nn.Module):
         x = self.layer_stacks(
             l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
         )
-
+        if return_chunk_l0:
+            chunks = l0_.view(l0_.shape[0], -1, 4).sum(dim=2)
+            return x, -torch.expm1(-128.0 * math.log(2.0) * chunks).mean()
         return x

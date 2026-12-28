@@ -422,9 +422,13 @@ class NNUE(nn.Module):
 
     def train_step(self, batch, current_epoch, global_step):
         _ = current_epoch
+        self._chunk_l0 = None
         loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["train_loss_epoch"].update(loss)
-        return {"loss": loss, "train_loss": loss.detach()}
+        self.loss_metrics["train_loss_epoch"].update(loss.detach())
+        total = loss
+        if self._chunk_l0 is not None:
+            total = loss + self.config.ft_chunk_l0 * self._chunk_l0
+        return {"loss": total, "train_loss": loss.detach()}
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
@@ -458,6 +462,7 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
+        penalize = self.training and self.config.ft_chunk_l0 > 0.0
         scorenet = self.model(
             us,
             them,
@@ -466,7 +471,10 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            penalize,
         )
+        if penalize:
+            scorenet, self._chunk_l0 = scorenet
         return self.compute_loss_with_scorenet(scorenet, batch, current_step)
 
     def compute_loss_with_scorenet(

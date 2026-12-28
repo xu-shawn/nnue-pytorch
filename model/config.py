@@ -128,6 +128,9 @@ class NNUEConfig(FeatureConfig):
     """Whether to use fake quantization with STE for weights during training."""
     fake_quant_warmup_steps: int = 0
     """Train without fake quantization (activations and weights) for the first N steps."""
+    ft_chunk_l0: float = 0.0
+    """Penalty weight on the share of 4-output first-layer chunks that are not all zero (the engine skips all-zero chunks).
+    Smooth count: 1 - 2^(-128 * sum of the chunk's outputs). Logged losses exclude it."""
     init_seed: int = -1
     """Seed torch right before the model is built, so the initialization is reproducible; -1 leaves it unseeded."""
 
