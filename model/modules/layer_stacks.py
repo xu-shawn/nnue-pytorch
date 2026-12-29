@@ -30,6 +30,13 @@ def stack_count(keys: list[str]) -> int:
     return count
 
 
+def piece_count_band(raw_index: torch.Tensor, ls_keys: str) -> torch.Tensor:
+    """The "piececount" key, (pieces - 1) // 4, of raw layer-stack indices."""
+    keys = stack_keys(ls_keys)
+    i = keys.index("piececount")
+    return raw_index // stack_count(keys[i + 1 :]) % STACK_KEY_STATES["piececount"]
+
+
 class LayerStacks(nn.Module):
     def __init__(
         self, count: int, config: LayerStacksConfig, quantization: QuantizationManager

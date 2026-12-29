@@ -5,6 +5,7 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import NNUEModel
+from .modules.layer_stacks import piece_count_band
 
 
 def _get_parameters(
@@ -55,7 +56,7 @@ def _double_sigmoid(x: Tensor, offset: float, scaling: float) -> Tensor:
 
 @torch.no_grad()
 def compute_target_pf_and_outcome(
-    score: Tensor, outcome: Tensor, loss_params
+    score: Tensor, outcome: Tensor, loss_params, low_piece_count: Tensor | None = None
 ) -> tuple[Tensor, Tensor, Tensor]:
     source_kind = torch.floor(outcome / 10.0)
     raw_outcome = outcome - 10.0 * source_kind
@@ -68,6 +69,11 @@ def compute_target_pf_and_outcome(
         + (loss_params.leela96_loss_weight - 1.0) * leela96
         + (loss_params.bt6_game_loss_weight - 1.0) * bt6_game
     )
+    if low_piece_count is not None:
+        drawn_lowpc = (raw_outcome == 0.5) & low_piece_count
+        row_weight = row_weight * (
+            1.0 + (loss_params.drawn_lowpc_loss_weight - 1.0) * drawn_lowpc
+        )
 
     remapped = remap_tablebase_score(
         score,
@@ -601,8 +607,14 @@ class NNUE(nn.Module):
 
         self.current_lambda = actual_lambda.detach()
 
+        low_piece_count = None
+        if self.config.loss_params.drawn_lowpc_loss_weight != 1.0:
+            low_piece_count = (
+                piece_count_band(_rest[0], self.model.ls_keys) <= 3
+            ).view_as(outcome)
+
         pf, raw_outcome, row_weight = compute_target_pf_and_outcome(
-            score, outcome, self.config.loss_params
+            score, outcome, self.config.loss_params, low_piece_count
         )
 
         blend = float(getattr(self.config, "distill_blend", 0.0))

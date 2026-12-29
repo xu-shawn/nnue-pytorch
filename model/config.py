@@ -112,6 +112,8 @@ class LossParams:
     """Loss weight of the rows from leela96 files."""
     bt6_game_loss_weight: float = 1.0
     """Loss weight of the BT6-labelled game rows (search-tree samples excluded)."""
+    drawn_lowpc_loss_weight: float = 1.0
+    """Loss weight of the drawn game rows with 16 or fewer pieces."""
     w1: float = 0.0
     """weight boost parameter 1 (default=0.0)"""
     w2: float = 0.5
