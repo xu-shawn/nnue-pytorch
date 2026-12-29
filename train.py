@@ -2,6 +2,9 @@ import os
 import random
 import signal
 import sys
+import time
+import urllib.parse
+import urllib.request
 import warnings
 
 import numpy as np
@@ -177,6 +180,46 @@ def prepare_stack_table(args) -> None:
             )
 
 
+def _resolve_nnue_source(src: str, cache_dir: str, rank: int, world_size: int) -> str:
+    """Return a local path to a .nnue file, downloading from http(s) URLs once on rank 0."""
+    if not src.startswith(("http://", "https://")):
+        if not os.path.exists(src):
+            raise FileNotFoundError(f"--resume-from-nnue path does not exist: {src}")
+        return src
+
+    os.makedirs(cache_dir, exist_ok=True)
+    name = os.path.basename(urllib.parse.urlparse(src).path) or "resume.nnue"
+    local_path = os.path.join(cache_dir, name)
+
+    if rank == 0 and not os.path.exists(local_path):
+        tmp_path = f"{local_path}.tmp.{os.getpid()}"
+        last_err = None
+        for attempt in range(5):
+            try:
+                print(f"Downloading {src} -> {local_path} (attempt {attempt + 1}/5)")
+                req = urllib.request.Request(src, headers={"User-Agent": "nnue-pytorch"})
+                with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                os.replace(tmp_path, local_path)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                time.sleep(2 * (attempt + 1))
+        if last_err is not None:
+            raise RuntimeError(f"Failed to download {src}: {last_err}") from last_err
+
+    if world_size > 1 and dist.is_initialized():
+        dist.barrier()
+    return local_path
+
+
 def main():
     args = tyro.cli(TrainingConfig)
     actual_threads, actual_workers = args.threads, args.num_workers
@@ -263,8 +306,31 @@ def main():
     feature_name = args.nnue_config.features
 
     max_epoch = args.max_epochs or 800
-    prepare_stack_table(args)
-    if args.resume_from_model is None:
+    if args.resume_from_model is not None and args.resume_from_nnue is not None:
+        raise ValueError("Specify at most one of --resume-from-model and --resume-from-nnue.")
+
+    if args.resume_from_nnue is not None and args.resume_from_checkpoint is None:
+        cache_dir = args.default_root_dir if args.default_root_dir else "logs/"
+        nnue_path = _resolve_nnue_source(args.resume_from_nnue, cache_dir, rank, world_size)
+        with open(nnue_path, "rb") as f:
+            reader = M.NNUEReader(
+                f,
+                feature_name,
+                config=args.nnue_config.model_config,
+            )
+        args.nnue_config.model_config.ls_remap_table = reader.config.ls_remap_table
+        nnue = M.NNUE(
+            config=args.nnue_config,
+            max_epoch=max_epoch,
+            num_batches_per_epoch=args.num_batches_per_epoch,
+            param_index=args.dataloader_config.param_index,
+        )
+        nnue.model = reader.model
+        nnue.train()
+        if is_master_process():
+            print(f"Loaded initial weights from .nnue: {nnue_path}")
+    elif args.resume_from_model is None:
+        prepare_stack_table(args)
         if args.nnue_config.init_seed >= 0:
             torch.manual_seed(args.nnue_config.init_seed)
         nnue = M.NNUE(
@@ -274,6 +340,7 @@ def main():
             param_index=args.dataloader_config.param_index,
         )
     else:
+        prepare_stack_table(args)
         assert os.path.exists(args.resume_from_model)
         try:
             nnue = torch.load(
