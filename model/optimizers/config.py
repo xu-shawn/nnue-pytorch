@@ -34,6 +34,12 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     lr: float = 4.0e-4
     """Initial learning rate."""
 
+    ls_lr_mult: float = 1.0
+    """Learning-rate multiplier for all layer-stack parameters."""
+
+    fc_lr_mult: float = 1.0
+    """Further multiplier for the first stack layer's weights, on top of ls_lr_mult."""
+
     ft_bucket_lr_mult: float = 0.25
     """Learning-rate multiplier for the bucketed rows of factorized feature transformer inputs
     (e.g. K32H3's king-bucket rows); their shared virtual rows keep the FT rate."""

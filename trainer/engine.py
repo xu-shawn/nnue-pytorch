@@ -221,7 +221,10 @@ class SimpleTrainer:
             penalty = 0.0
             if self.model.config.ft_chunk_l0 > 0.0:
                 scorenet, chunk_l0 = scorenet
-                penalty = self.model.config.ft_chunk_l0 * chunk_l0
+                penalty = (
+                    _unwrap_module(self.model).chunk_l0_weight(self.global_step)
+                    * chunk_l0
+                )
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
                 scorenet, batch, self.global_step
             )

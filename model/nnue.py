@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
@@ -138,6 +140,9 @@ class NNUE(nn.Module):
         self.optimizer_wrapper = optimizer_config.get_optimizer_wrapper()
 
         LRs = [optimizer_config.lr] * 10
+        LRs[2:] = [lr * optimizer_config.ls_lr_mult for lr in LRs[2:]]
+        LRs[2] *= optimizer_config.fc_lr_mult
+        LRs[4] *= optimizer_config.fc_lr_mult
 
         ft_wd = optimizer_config.ft_weight_decay
         virtual_ft_wd = optimizer_config.virtual_ft_weight_decay
@@ -212,9 +217,12 @@ class NNUE(nn.Module):
         gfw = self.model.layer_stacks.group_factor_params(biases=False)
         gfb = self.model.layer_stacks.group_factor_params(biases=True)
         if gfw:
-            train_params.append(
-                {"params": gfw, "lr": LRs[2], "weight_decay": factorized_wd}
-            )
+            fc = {id(p) for p in self.model.layer_stacks.l1.group_factor_w}
+            for lr, is_fc in ((LRs[2], True), (LRs[6], False)):
+                params = [p for p in gfw if (id(p) in fc) == is_fc]
+                train_params.append(
+                    {"params": params, "lr": lr, "weight_decay": factorized_wd}
+                )
             train_params.append({"params": gfb, "lr": LRs[3], "weight_decay": 0.0})
 
         bucket_mult = optimizer_config.ft_bucket_lr_mult
@@ -420,6 +428,17 @@ class NNUE(nn.Module):
 
     # --- Training step implementation ---
 
+    def chunk_l0_weight(self, step: int) -> float:
+        """--ft-chunk-l0, scaled along a cosine to --ft-chunk-l0-end-scale over the decay phase of the WSD schedule."""
+        weight, end = self.config.ft_chunk_l0, self.config.ft_chunk_l0_end_scale
+        opt = self.config.optimizer_config
+        decay_steps = int(opt.one_cycle_steps * opt.wsd_decay_pct)
+        if end == 1.0 or opt.lr_schedule != "wsd" or decay_steps <= 0:
+            return weight
+        t = (step - (opt.one_cycle_steps - decay_steps)) / decay_steps
+        t = min(1.0, max(0.0, t))
+        return weight * (end + (1.0 - end) * 0.5 * (1.0 + math.cos(math.pi * t)))
+
     def train_step(self, batch, current_epoch, global_step):
         _ = current_epoch
         self._chunk_l0 = None
@@ -427,7 +446,7 @@ class NNUE(nn.Module):
         self.loss_metrics["train_loss_epoch"].update(loss.detach())
         total = loss
         if self._chunk_l0 is not None:
-            total = loss + self.config.ft_chunk_l0 * self._chunk_l0
+            total = loss + self.chunk_l0_weight(global_step) * self._chunk_l0
         return {"loss": total, "train_loss": loss.detach()}
 
     @torch.no_grad()

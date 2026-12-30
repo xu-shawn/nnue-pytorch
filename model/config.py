@@ -131,6 +131,8 @@ class NNUEConfig(FeatureConfig):
     ft_chunk_l0: float = 0.0
     """Penalty weight on the share of 4-output first-layer chunks that are not all zero (the engine skips all-zero chunks).
     Smooth count: 1 - 2^(-128 * sum of the chunk's outputs). Logged losses exclude it."""
+    ft_chunk_l0_end_scale: float = 1.0
+    """Multiplier of --ft-chunk-l0 at the end of the WSD schedule: 1 until the decay starts, then a cosine to this."""
     init_seed: int = -1
     """Seed torch right before the model is built, so the initialization is reproducible; -1 leaves it unseeded."""
 
